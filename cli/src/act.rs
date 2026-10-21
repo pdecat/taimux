@@ -488,6 +488,66 @@ pub fn conversation_of(pane: &str) -> Result<(String, String), String> {
     }
 }
 
+/// How a conversation reaches the agent on one line of the ctrl-o menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// atuin resumes it as it is, in the agent that recorded it.
+    Resume,
+    /// atuin writes it out as a new session of that same agent, with the same
+    /// history, and leaves the original alone.
+    Fork,
+    /// atuin carries the whole conversation into a different agent.
+    Whole,
+    /// A prompt: the task, the git state and the last few turns.
+    Prompt,
+}
+
+impl Way {
+    fn says(self, own: bool) -> &'static str {
+        match self {
+            Way::Resume => "resume it, through atuin",
+            Way::Fork => "fork: a new session, same history, through atuin",
+            Way::Whole => "the whole conversation, through atuin",
+            Way::Prompt if own => "a prompt, in a new session",
+            Way::Prompt => "a prompt",
+        }
+    }
+}
+
+/// The ctrl-o menu, in order: the agent the conversation came from first, the
+/// way atuin's own chooser puts it, then every other agent on `PATH`.
+///
+/// The original agent used to be left out, on the grounds that continuing in
+/// the tool that already has the conversation is Enter. That holds for a row of
+/// this machine's, and not for a thread from another one, where nothing on the
+/// menu said which tool it had been. Through atuin it gets resume and fork,
+/// except on a live pane, which is open already and which atuin would refuse to
+/// resume underneath its agent. Without atuin, a fresh session carrying the
+/// prompt is the one way taimux has.
+fn menu(
+    from: &str,
+    installed: &[&'static str],
+    atuin: bool,
+    live: bool,
+) -> Vec<(&'static str, Way)> {
+    let mut out = Vec::new();
+    if let Some(own) = installed.iter().copied().find(|t| *t == from) {
+        if atuin {
+            if !live {
+                out.push((own, Way::Resume));
+            }
+            out.push((own, Way::Fork));
+        } else {
+            out.push((own, Way::Prompt));
+        }
+    }
+    for t in installed.iter().copied().filter(|t| *t != from) {
+        let whole = atuin && taimux_core::atuin::can_continue_in(t);
+        out.push((t, if whole { Way::Whole } else { Way::Prompt }));
+    }
+    out
+}
+
 /// ctrl-o: pick a target agent, then open the conversation in it.
 pub fn handoff_one(pane: &str) {
     let mut out = std::io::stdout();
@@ -512,27 +572,23 @@ pub fn handoff_one(pane: &str) {
         agent.clone()
     };
 
-    // The source is not offered as a target: continuing a conversation in the
-    // tool that already has it is Enter, which resumes it rather than starting a
-    // fresh one carrying a summary of itself.
-    let targets: Vec<&str> = taimux_core::handoff::installed()
-        .into_iter()
-        .filter(|t| *t != from)
-        .collect();
-    if targets.is_empty() {
-        println!("\x1b[1mtaimux: no other agent is installed\x1b[0m\n");
-        println!("  A handoff starts a DIFFERENT tool on this conversation, and");
-        println!("  {} is the only one on your PATH.\n", from);
-        any_key();
-        return;
-    }
-
-    // Asked once, before the menu, so the menu can say which way each target
+    // Asked once, before the menu, so the menu can say which way each line
     // goes: atuin carries the whole conversation into the agents it knows, and
     // the rest get the prompt.
     let thread =
         taimux_core::atuin::thread_id(&agent, &key).filter(|_| taimux_core::atuin::enabled());
-    let whole = |t: &str| thread.is_some() && taimux_core::atuin::can_continue_in(t);
+    let entries = menu(
+        &from,
+        &taimux_core::handoff::installed(),
+        thread.is_some(),
+        pane.starts_with('%'),
+    );
+    if entries.is_empty() {
+        println!("\x1b[1mtaimux: no agent is installed to take it\x1b[0m\n");
+        println!("  None of the agents taimux can start is on your PATH.\n");
+        any_key();
+        return;
+    }
 
     let title = if meta.title.is_empty() {
         "(no title)"
@@ -540,7 +596,7 @@ pub fn handoff_one(pane: &str) {
         &meta.title
     };
     println!(
-        "\x1b[1mtaimux: continue this {} conversation elsewhere\x1b[0m\n",
+        "\x1b[1mtaimux: continue this {} conversation\x1b[0m\n",
         taimux_core::handoff::display_name(&from)
     );
     println!("  \x1b[1;36m{}\x1b[0m", title);
@@ -548,7 +604,7 @@ pub fn handoff_one(pane: &str) {
         "  \x1b[90m{}\x1b[0m\n",
         if meta.cwd.is_empty() { "?" } else { &meta.cwd }
     );
-    if targets.iter().any(|t| whole(t)) {
+    if entries.iter().any(|(_, w)| *w != Way::Prompt) {
         println!("  Through atuin, the whole conversation goes over, tool calls and");
         println!("  all. A prompt carries the task, the repository's state and the");
         println!("  last few turns, and points at the transcript for the rest.\n");
@@ -556,16 +612,12 @@ pub fn handoff_one(pane: &str) {
         println!("  The prompt carries the task, the repository's state and the last");
         println!("  few turns, and points at the transcript for the rest.\n");
     }
-    for (i, t) in targets.iter().enumerate() {
+    for (i, (t, way)) in entries.iter().enumerate() {
         println!(
             "    \x1b[1m{}\x1b[0m  {:<12} \x1b[90m{}\x1b[0m",
             i + 1,
             taimux_core::handoff::display_name(t),
-            if whole(t) {
-                "the whole conversation, through atuin"
-            } else {
-                "a prompt"
-            }
+            way.says(*t == from)
         );
     }
     println!("\n  Anything else cancels.");
@@ -575,18 +627,23 @@ pub fn handoff_one(pane: &str) {
         println!("\r\n  (no readable terminal to ask on)");
         return;
     };
-    let Some(target) = c
+    let Some((target, way)) = c
         .to_digit(10)
-        .and_then(|n| targets.get(n as usize - 1).copied())
+        .and_then(|n| entries.get((n as usize).wrapping_sub(1)).copied())
     else {
         return; // anything that is not one of the offered numbers cancels
     };
 
-    if let Some(id) = thread.as_deref().filter(|_| whole(target)) {
+    if let Some(id) = thread.as_deref().filter(|_| way != Way::Prompt) {
         // atuin writes the new session before it prints the line that opens
         // it, so a failure here has written nothing, and the prompt is still a
         // way over: offered, not taken, since it carries far less.
-        match taimux_core::atuin::continue_line(id, target) {
+        let line = match way {
+            Way::Resume => taimux_core::atuin::resume_line(id),
+            Way::Fork => taimux_core::atuin::fork_line(id),
+            _ => taimux_core::atuin::continue_line(id, target),
+        };
+        match line {
             Ok(line) => {
                 if !taimux_core::tmux::open_atuin_line(&meta.cwd, &line) {
                     clear(&mut out);
@@ -768,5 +825,54 @@ mod tests {
         let empty = "claude: 2.1.258 installed at /l\n\nnothing to restart.\n";
         assert!(plan_panes(empty).is_empty());
         assert_eq!(count_in(empty, "to restart ("), None);
+    }
+
+    const ALL: [&str; 5] = ["claude", "codex", "gemini", "opencode", "agy"];
+
+    /// The agent the conversation came from leads, as resume and fork through
+    /// atuin; the others follow, carried whole where atuin knows them.
+    #[test]
+    fn the_menu_offers_the_original_agent_first() {
+        assert_eq!(
+            menu("claude", &ALL, true, false),
+            [
+                ("claude", Way::Resume),
+                ("claude", Way::Fork),
+                ("codex", Way::Whole),
+                ("gemini", Way::Prompt),
+                ("opencode", Way::Whole),
+                ("agy", Way::Prompt),
+            ]
+        );
+    }
+
+    /// A live pane is open already: resuming it underneath its agent is what
+    /// atuin refuses, so only the fork is offered.
+    #[test]
+    fn a_live_pane_is_forked_not_resumed() {
+        assert_eq!(
+            menu("claude", &["claude", "codex"], true, true),
+            [("claude", Way::Fork), ("codex", Way::Whole)]
+        );
+    }
+
+    /// Without atuin every line is a prompt, the original agent's included.
+    #[test]
+    fn without_atuin_every_line_is_a_prompt() {
+        assert_eq!(
+            menu("gemini", &["claude", "gemini"], false, false),
+            [("gemini", Way::Prompt), ("claude", Way::Prompt)]
+        );
+        assert_eq!(Way::Prompt.says(true), "a prompt, in a new session");
+    }
+
+    /// An original agent that is not installed here is not offered.
+    #[test]
+    fn an_agent_that_is_not_here_is_not_offered() {
+        assert_eq!(
+            menu("pi", &["claude"], true, false),
+            [("claude", Way::Whole)]
+        );
+        assert!(menu("claude", &[], true, false).is_empty());
     }
 }

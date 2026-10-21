@@ -149,9 +149,10 @@ fn resurrect_main(file: &str, dry: bool, verbose: bool) -> i32 {
 /// running it.
 ///
 /// Where atuin can carry the whole conversation into `--to`, it does, as ctrl-o
-/// does, and `--prompt` asks for the prompt anyway. atuin writes the new session
-/// before it can say how to open it, so on that path `--print` has already
-/// written it: the line it shows is real, not a dry run.
+/// does, and `--prompt` asks for the prompt anyway. `--fork` is ctrl-o's fork
+/// line: a new session of the conversation's own agent, through atuin. atuin
+/// writes the new session before it can say how to open it, so on those paths
+/// `--print` has already written it: the line it shows is real, not a dry run.
 fn handoff_main(a: &[String]) -> i32 {
     let flag = |n: &str| -> Option<String> {
         a.iter()
@@ -174,23 +175,14 @@ fn handoff_main(a: &[String]) -> i32 {
         .and_then(|v| v.parse().ok())
         .or_else(|| taimux_core::env::var("TAIMUX_HANDOFF_TURNS").and_then(|v| v.parse().ok()))
         .unwrap_or(taimux_core::handoff::DEFAULT_TURNS);
-    let Some(to) = flag("--to") else {
-        print!("{}", taimux_core::handoff::build(&agent, &key, turns));
-        return 0;
-    };
     let print = a.iter().any(|x| x == "--print");
 
-    let thread = taimux_core::atuin::thread_id(&agent, &key).filter(|_| {
-        !a.iter().any(|x| x == "--prompt")
-            && taimux_core::atuin::can_continue_in(&to)
-            && taimux_core::atuin::enabled()
-    });
-    if let Some(thread) = thread {
-        let line = match taimux_core::atuin::continue_line(&thread, &to) {
+    // An atuin line: printed, or opened where atuin's `cd` will take it.
+    let atuin_line = |line: Result<String, String>| -> i32 {
+        let line = match line {
             Ok(l) => l,
             Err(why) => {
-                eprintln!("taimux handoff: atuin could not carry it over: {}", why);
-                eprintln!("taimux handoff: --prompt hands it over as a prompt instead");
+                eprintln!("taimux handoff: atuin could not do it: {}", why);
                 return 1;
             }
         };
@@ -199,12 +191,31 @@ fn handoff_main(a: &[String]) -> i32 {
             return 0;
         }
         let cwd = taimux_core::agents::meta(&agent, &key).cwd;
-        return if taimux_core::tmux::open_atuin_line(&cwd, &line) {
+        if taimux_core::tmux::open_atuin_line(&cwd, &line) {
             0
         } else {
             eprintln!("taimux handoff: tmux would not open a window");
             1
+        }
+    };
+    let thread =
+        || taimux_core::atuin::thread_id(&agent, &key).filter(|_| taimux_core::atuin::enabled());
+
+    if a.iter().any(|x| x == "--fork") {
+        let Some(thread) = thread() else {
+            eprintln!("taimux handoff: --fork goes through atuin, which has not captured this conversation");
+            return 1;
         };
+        return atuin_line(taimux_core::atuin::fork_line(&thread));
+    }
+    let Some(to) = flag("--to") else {
+        print!("{}", taimux_core::handoff::build(&agent, &key, turns));
+        return 0;
+    };
+    if !a.iter().any(|x| x == "--prompt") && taimux_core::atuin::can_continue_in(&to) {
+        if let Some(thread) = thread() {
+            return atuin_line(taimux_core::atuin::continue_line(&thread, &to));
+        }
     }
 
     let prompt = taimux_core::handoff::build(&agent, &key, turns);

@@ -1402,10 +1402,13 @@ and taimux can resolve a live claude pane to its transcript by the same ladder
 [restart](#taimux-restart) uses. A live pane running any other agent refuses and
 says why, on the rule above.
 
-The menu offers only the agents actually on your `PATH`, and never the one the
-conversation came from: continuing in the tool that already has it is **Enter**,
-which resumes it rather than starting a fresh session carrying a summary of
-itself.
+The menu offers only the agents actually on your `PATH`, the one the
+conversation came from first, the way atuin's own chooser puts it: through
+[atuin](#atuin-threads), **resume** (left out on a live pane, which is open
+already) and **fork**, a new session with the same history; without it, a
+prompt in a fresh session. It used to be left out, since continuing in the tool
+that already has the conversation is **Enter**, but on a thread from another
+machine nothing on the menu then said which tool it had been.
 
 Each target is started the way that tool takes a prompt interactively, which is
 not always the obvious flag: `opencode --prompt` rather than `opencode run`, and
@@ -1419,6 +1422,7 @@ taimux handoff <row id>                  # print the prompt
 taimux handoff <row id> --to codex       # open a window running codex on it
 taimux handoff <row id> --to codex --print   # …show the command line instead
 taimux handoff <row id> --to codex --prompt  # a prompt even where atuin could carry it
+taimux handoff <row id> --fork           # fork it in its own agent, through atuin
 ```
 
 A row id is what `taimux dead-rows` prints (`dead:<agent>:<key>`), or a local
@@ -1472,9 +1476,12 @@ conversation atuin captured, going to an agent atuin knows (Claude Code, Codex
 or OpenCode), it runs `atuin resume <id> --in <agent> --print` instead, which
 writes the conversation out as a new session of that agent, tool calls and their
 results included, linked back to the original as a continuation, and taimux
-opens it in a new window. Gemini and Antigravity still get the prompt. If atuin
-refuses (a session that went different ways on two machines, for one), the
-reason is shown and `p` hands it over as a prompt instead.
+opens it in a new window. Gemini and Antigravity still get the prompt. The agent
+the conversation came from leads the menu with `atuin resume <id> --print`
+(resume) and `atuin resume <id> --fork --print` (a new session of the same
+agent with the same history, the original left alone). If atuin refuses (a
+session that went different ways on two machines, for one), the reason is shown
+and `p` hands it over as a prompt instead.
 
 Nothing here happens without atuin: no `atuin` on `PATH`, capture off, or
 `TAIMUX_ATUIN=0`, and there are no atuin rows and every handoff is a prompt.

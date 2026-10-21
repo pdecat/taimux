@@ -320,6 +320,13 @@ pub fn continue_line(id: &str, target: &str) -> Result<String, String> {
     last_line(run(&["resume", id, "--in", target, "--print"])?)
 }
 
+/// The line that opens a fork of a conversation: a new session of its own
+/// agent with the same history, written out before the line is printed, and the
+/// original left as it was.
+pub fn fork_line(id: &str) -> Result<String, String> {
+    last_line(run(&["resume", id, "--fork", "--print"])?)
+}
+
 /// The command a `--print` ended with. What it caught up or wrote is said on
 /// stderr, so stdout is the line alone, but an empty one is still an answer
 /// nobody can run.
