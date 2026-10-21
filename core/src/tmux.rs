@@ -96,6 +96,16 @@ pub fn switch_local(pane: &str, zoom: bool) -> bool {
 /// carried through to the keypress rather than swallowed, because a key that
 /// looks like it did nothing is the worst outcome available here.
 pub fn resume_dead(agent: &str, key: &str, cwd: &str) -> Result<(), String> {
+    // An atuin thread is usually another machine's, so the directory it ran in
+    // being absent here is the normal case rather than a reason to refuse.
+    if agent == crate::atuin::AGENT {
+        let cmd = crate::agents::resume(agent, key)?;
+        return if open_atuin_line(cwd, &cmd) {
+            Ok(())
+        } else {
+            Err("tmux would not open a window".into())
+        };
+    }
     // A file-backed session has to still be on disk; a database-backed one has
     // no file to check and its store answered a moment ago.
     if key.starts_with('/') && !std::path::Path::new(key).is_file() {
@@ -117,11 +127,30 @@ pub fn resume_dead(agent: &str, key: &str, cwd: &str) -> Result<(), String> {
     }
 }
 
-/// The directory a past conversation ran in, off the sessions cache.
+/// Open a window running a line atuin printed.
+///
+/// atuin picks the directory itself (the conversation's own when it exists
+/// here, else the same spot in a checkout of the same repository, else where it
+/// was asked from) and its line opens with that `cd`, so `-c` is only where the
+/// shell starts: the conversation's directory when it is here, `$HOME` when it
+/// is not, which for a thread from another machine is the usual case.
+///
+/// Not through `command` like taimux's own lines: this one is atuin's, quoted
+/// by atuin, and run by a shell that has no aliases to dodge.
+pub fn open_atuin_line(cwd: &str, line: &str) -> bool {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    let start = if std::path::Path::new(cwd).is_dir() {
+        cwd
+    } else {
+        &home
+    };
+    run(&["new-window", "-c", start, line])
+}
+
+/// The directory a past conversation ran in, off the sessions cache (or the
+/// threads cache, for one only atuin has).
 pub fn past_cwd(agent: &str, key: &str) -> String {
-    crate::index::sessions()
-        .into_iter()
-        .find(|e| e.agent == agent && e.key == key)
+    crate::index::past_session(agent, key)
         .map(|e| e.cwd)
         .unwrap_or_default()
 }
@@ -214,9 +243,7 @@ pub fn preview_dead(id: &str, query: &str) -> String {
         s.push_str("\x1b[31mthat row does not name a conversation\x1b[0m\n");
         return s;
     };
-    let meta = crate::index::sessions()
-        .into_iter()
-        .find(|e| e.agent == agent && e.key == key);
+    let meta = crate::index::past_session(agent, key);
     let cwd = meta.as_ref().map(|m| m.cwd.clone()).unwrap_or_default();
     let ver = meta.as_ref().map(|m| m.version.clone()).unwrap_or_default();
     s.push_str(&format!(

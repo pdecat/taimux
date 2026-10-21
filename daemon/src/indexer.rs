@@ -572,6 +572,9 @@ pub fn pass(rows: &str, search: bool, sessions: bool) {
     }
     if sessions {
         sessions_scan(&live);
+        // After the scan, which is what says which threads this disk already
+        // has. On its own clock (TAIMUX_ATUIN_TTL), not this pass's.
+        taimux_core::atuin::refresh();
         if search {
             index_dead();
         }

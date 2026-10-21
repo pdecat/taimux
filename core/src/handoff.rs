@@ -60,7 +60,13 @@ pub fn display_name(agent: &str) -> &str {
 /// The handoff prompt for one conversation.
 pub fn build(agent: &str, key: &str, turns: usize) -> String {
     let meta = agents::meta(agent, key);
-    let name = display_name(agent);
+    // A thread from atuin carries the agent that recorded it where a version
+    // would be, and that agent is who the prompt says it came from.
+    let name = display_name(if agent == crate::atuin::AGENT {
+        &meta.version
+    } else {
+        agent
+    });
     let mut out = String::new();
 
     let article = if name.starts_with(['A', 'E', 'I', 'O', 'U']) {
@@ -169,7 +175,7 @@ pub fn installed() -> Vec<&'static str> {
         .collect()
 }
 
-fn on_path(exe: &str) -> bool {
+pub fn on_path(exe: &str) -> bool {
     let Ok(path) = std::env::var("PATH") else {
         return false;
     };

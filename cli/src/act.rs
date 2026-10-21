@@ -503,22 +503,37 @@ pub fn handoff_one(pane: &str) {
         }
     };
 
+    let meta = taimux_core::agents::meta(&agent, &key);
+    // Who recorded it. A thread only atuin has carries that agent where a
+    // version would be, and its row's agent field says atuin.
+    let from = if agent == taimux_core::atuin::AGENT {
+        meta.version.clone()
+    } else {
+        agent.clone()
+    };
+
     // The source is not offered as a target: continuing a conversation in the
     // tool that already has it is Enter, which resumes it rather than starting a
     // fresh one carrying a summary of itself.
     let targets: Vec<&str> = taimux_core::handoff::installed()
         .into_iter()
-        .filter(|t| *t != agent)
+        .filter(|t| *t != from)
         .collect();
     if targets.is_empty() {
         println!("\x1b[1mtaimux: no other agent is installed\x1b[0m\n");
         println!("  A handoff starts a DIFFERENT tool on this conversation, and");
-        println!("  {} is the only one on your PATH.\n", agent);
+        println!("  {} is the only one on your PATH.\n", from);
         any_key();
         return;
     }
 
-    let meta = taimux_core::agents::meta(&agent, &key);
+    // Asked once, before the menu, so the menu can say which way each target
+    // goes: atuin carries the whole conversation into the agents it knows, and
+    // the rest get the prompt.
+    let thread =
+        taimux_core::atuin::thread_id(&agent, &key).filter(|_| taimux_core::atuin::enabled());
+    let whole = |t: &str| thread.is_some() && taimux_core::atuin::can_continue_in(t);
+
     let title = if meta.title.is_empty() {
         "(no title)"
     } else {
@@ -526,20 +541,31 @@ pub fn handoff_one(pane: &str) {
     };
     println!(
         "\x1b[1mtaimux: continue this {} conversation elsewhere\x1b[0m\n",
-        taimux_core::handoff::display_name(&agent)
+        taimux_core::handoff::display_name(&from)
     );
     println!("  \x1b[1;36m{}\x1b[0m", title);
     println!(
         "  \x1b[90m{}\x1b[0m\n",
         if meta.cwd.is_empty() { "?" } else { &meta.cwd }
     );
-    println!("  The prompt carries the task, the repository's state and the last");
-    println!("  few turns, and points at the transcript for the rest.\n");
+    if targets.iter().any(|t| whole(t)) {
+        println!("  Through atuin, the whole conversation goes over, tool calls and");
+        println!("  all. A prompt carries the task, the repository's state and the");
+        println!("  last few turns, and points at the transcript for the rest.\n");
+    } else {
+        println!("  The prompt carries the task, the repository's state and the last");
+        println!("  few turns, and points at the transcript for the rest.\n");
+    }
     for (i, t) in targets.iter().enumerate() {
         println!(
-            "    \x1b[1m{}\x1b[0m  {}",
+            "    \x1b[1m{}\x1b[0m  {:<12} \x1b[90m{}\x1b[0m",
             i + 1,
-            taimux_core::handoff::display_name(t)
+            taimux_core::handoff::display_name(t),
+            if whole(t) {
+                "the whole conversation, through atuin"
+            } else {
+                "a prompt"
+            }
         );
     }
     println!("\n  Anything else cancels.");
@@ -555,6 +581,36 @@ pub fn handoff_one(pane: &str) {
     else {
         return; // anything that is not one of the offered numbers cancels
     };
+
+    if let Some(id) = thread.as_deref().filter(|_| whole(target)) {
+        // atuin writes the new session before it prints the line that opens
+        // it, so a failure here has written nothing, and the prompt is still a
+        // way over: offered, not taken, since it carries far less.
+        match taimux_core::atuin::continue_line(id, target) {
+            Ok(line) => {
+                if !taimux_core::tmux::open_atuin_line(&meta.cwd, &line) {
+                    clear(&mut out);
+                    println!("\x1b[1mtaimux: tmux would not open a window\x1b[0m\n");
+                    any_key();
+                }
+                return;
+            }
+            Err(why) => {
+                clear(&mut out);
+                println!("\x1b[1mtaimux: atuin could not carry it over\x1b[0m\n");
+                for l in why.lines() {
+                    println!("  {}", l);
+                }
+                print!(
+                    "\n  \x1b[1mp\x1b[0m hands it over as a prompt instead. Anything else cancels."
+                );
+                let _ = out.flush();
+                if !matches!(read_one_key(), Pressed::Key('p')) {
+                    return;
+                }
+            }
+        }
+    }
 
     // Built AFTER the choice, not before: it forks git twice and reads the tail
     // of a transcript, which is work nobody asked for while a menu is on screen.

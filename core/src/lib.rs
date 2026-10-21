@@ -8,6 +8,7 @@
 //! a default feature, because two agents keep their conversations in one.
 
 pub mod agents;
+pub mod atuin;
 pub mod conv;
 pub mod env;
 pub mod handoff;

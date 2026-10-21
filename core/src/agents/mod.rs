@@ -125,6 +125,7 @@ pub fn meta(agent: &str, key: &str) -> Meta {
         "gemini" => gemini::meta(key),
         "opencode" => opencode::meta(key),
         "agy" => agy::meta(key),
+        crate::atuin::AGENT => crate::atuin::meta(key),
         _ => Meta::default(),
     }
 }
@@ -165,6 +166,7 @@ pub fn turns(agent: &str, key: &str, want: usize) -> Vec<Turn> {
         "gemini" => gemini::turns(key, want),
         "opencode" => opencode::turns(key, want),
         "agy" => agy::turns(key, want),
+        crate::atuin::AGENT => crate::atuin::turns(key, want),
         _ => Vec::new(),
     }
 }
@@ -173,6 +175,9 @@ pub fn turns(agent: &str, key: &str, want: usize) -> Vec<Turn> {
 ///
 /// `Err` rather than `None` because a key that visibly does nothing is the one
 /// outcome worth avoiding: a tool with no resume-by-id has to say so.
+///
+/// An atuin thread's command is atuin's to build, and building it can write the
+/// session out first (see `atuin::resume_line`), so ask for it only to run it.
 pub fn resume(agent: &str, key: &str) -> Result<String, String> {
     match agent {
         "claude" => Ok(claude::resume(key)),
@@ -180,6 +185,7 @@ pub fn resume(agent: &str, key: &str) -> Result<String, String> {
         "gemini" => gemini::resume(key),
         "opencode" => Ok(opencode::resume(key)),
         "agy" => agy::resume(key),
+        crate::atuin::AGENT => crate::atuin::resume_line(key),
         _ => Err(format!(
             "taimux does not know how to resume a {} session",
             agent

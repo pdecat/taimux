@@ -300,7 +300,13 @@ pub fn header(now: i64) -> String {
 }
 
 pub fn sessions() -> Vec<Session> {
-    let Ok(text) = std::fs::read_to_string(sessions_file()) else {
+    read_sessions(&sessions_file())
+}
+
+/// A cache in the sessions format: this machine's conversations, or atuin's
+/// threads, which are written the same way so the past list reads both alike.
+pub fn read_sessions(path: &std::path::Path) -> Vec<Session> {
+    let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
     let mut lines = text.lines();
@@ -386,7 +392,21 @@ pub fn dead_rows(now: i64) -> String {
         // it says so than that it looks like a box with no history in it.
         return "dead:!\t-\t-\t-\t\tdead\t-\tstill reading your conversations…\n".to_string();
     }
-    past_rows(sessions(), now)
+    // atuin's threads go in among this machine's by date, as the history they
+    // are; the threads cache only ever holds the ones this disk lacks.
+    let mut all = sessions();
+    all.extend(crate::atuin::threads());
+    past_rows(all, now)
+}
+
+/// One past conversation's cache entry, from whichever cache keeps its agent.
+pub fn past_session(agent: &str, key: &str) -> Option<Session> {
+    let all = if agent == crate::atuin::AGENT {
+        crate::atuin::threads()
+    } else {
+        sessions()
+    };
+    all.into_iter().find(|e| e.agent == agent && e.key == key)
 }
 
 /// The rows themselves, **newest first**, whatever order they were read in, each

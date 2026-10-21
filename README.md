@@ -73,6 +73,7 @@ ones. Same pane scan, same reading of what each session is doing. See
 - [Every pane](#every-pane)
 - [Past sessions](#past-sessions)
 - [Carrying a conversation into another agent](#carrying-a-conversation-into-another-agent)
+- [atuin threads](#atuin-threads)
 - [Sessions on other hosts](#sessions-on-other-hosts)
 - [Putting a Claude Code session back](#putting-a-claude-code-session-back)
   - [`taimux restart`](#taimux-restart)
@@ -1417,14 +1418,71 @@ The same thing without the picker:
 taimux handoff <row id>                  # print the prompt
 taimux handoff <row id> --to codex       # open a window running codex on it
 taimux handoff <row id> --to codex --print   # …show the command line instead
+taimux handoff <row id> --to codex --prompt  # a prompt even where atuin could carry it
 ```
 
 A row id is what `taimux dead-rows` prints (`dead:<agent>:<key>`), or a local
 claude pane id.
 
+Where [atuin](#atuin-threads) captures the conversation and knows the target
+(Claude Code, Codex and OpenCode), it carries the **whole** conversation over
+instead of a prompt, and the menu says which way each target goes.
+
 | variable | default | |
 |---|---|---|
 | `TAIMUX_HANDOFF_TURNS` | `6` | turns of the conversation the prompt carries |
+
+## atuin threads
+
+[atuin](https://atuin.sh) 18.24 and later can capture agent sessions as
+**threads** (`[threads] capture = true` in its config, or `atuin threads
+enable`): its daemon keeps Claude Code, Codex, OpenCode and Pi conversations in
+its record store and syncs them between machines like shell history. Where it
+does, taimux uses it for the two things it cannot do from this disk alone. It
+asks the `atuin` binary for everything and never reads atuin's database, whose
+schema is atuin's business.
+
+**Other machines' past sessions.** The past list reads each agent's files where
+they lie, so it ends at this machine, and the [ssh federation](#sessions-on-other-hosts)
+only ever asks another host about its panes. Threads only atuin has join the
+list among this machine's, by date, as `dead:atuin:<atuin id>` rows whose agent
+column reads `atuin claude`, `atuin opencode` and so on: another machine's
+conversations, and those of an agent taimux has no reader for. Left out:
+
+- a thread whose session is on this disk, which is already on the list under its
+  own agent;
+- a thread atuin recorded under another one (a subagent, a workflow agent, an
+  OpenCode child session, a fork), which atuin's own picker hides the same way.
+  The listing is flat, and here those outnumbered the conversations they belong
+  to five to one.
+
+The preview shows its last turns as atuin recorded them (one `atuin threads
+show`, under a tenth of a second for a thousand messages). **Enter** runs
+`atuin resume <id> --print` and opens what it prints in a new window: atuin
+writes the conversation out as its agent's own transcript first, then picks the
+directory (the conversation's own when it exists here, else the same place in a
+checkout of the same repository, else where taimux was opened from). Once it is
+written out, the conversation is on this disk, and from the next pass on it is
+listed under its own agent instead. Searching a thread's content is not wired
+up: the row matches on what it shows.
+
+**A handoff that carries everything.** `Ctrl-o` normally hands over a prompt:
+the task, the git state and the last few turns, pointing at the transcript. For a
+conversation atuin captured, going to an agent atuin knows (Claude Code, Codex
+or OpenCode), it runs `atuin resume <id> --in <agent> --print` instead, which
+writes the conversation out as a new session of that agent, tool calls and their
+results included, linked back to the original as a continuation, and taimux
+opens it in a new window. Gemini and Antigravity still get the prompt. If atuin
+refuses (a session that went different ways on two machines, for one), the
+reason is shown and `p` hands it over as a prompt instead.
+
+Nothing here happens without atuin: no `atuin` on `PATH`, capture off, or
+`TAIMUX_ATUIN=0`, and there are no atuin rows and every handoff is a prompt.
+
+| variable | default | |
+|---|---|---|
+| `TAIMUX_ATUIN` | `1` | `0` leaves atuin alone entirely |
+| `TAIMUX_ATUIN_TTL` | `30` | seconds between two listings of atuin's threads |
 
 ## Sessions on other hosts
 

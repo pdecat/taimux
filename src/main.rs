@@ -147,6 +147,11 @@ fn resurrect_main(file: &str, dry: bool, verbose: bool) -> i32 {
 /// and the one a pipeline wants. With `--to <agent>` it opens a window running
 /// that agent on it, and `--print` alongside shows the command line instead of
 /// running it.
+///
+/// Where atuin can carry the whole conversation into `--to`, it does, as ctrl-o
+/// does, and `--prompt` asks for the prompt anyway. atuin writes the new session
+/// before it can say how to open it, so on that path `--print` has already
+/// written it: the line it shows is real, not a dry run.
 fn handoff_main(a: &[String]) -> i32 {
     let flag = |n: &str| -> Option<String> {
         a.iter()
@@ -169,12 +174,40 @@ fn handoff_main(a: &[String]) -> i32 {
         .and_then(|v| v.parse().ok())
         .or_else(|| taimux_core::env::var("TAIMUX_HANDOFF_TURNS").and_then(|v| v.parse().ok()))
         .unwrap_or(taimux_core::handoff::DEFAULT_TURNS);
-    let prompt = taimux_core::handoff::build(&agent, &key, turns);
-
     let Some(to) = flag("--to") else {
-        print!("{}", prompt);
+        print!("{}", taimux_core::handoff::build(&agent, &key, turns));
         return 0;
     };
+    let print = a.iter().any(|x| x == "--print");
+
+    let thread = taimux_core::atuin::thread_id(&agent, &key).filter(|_| {
+        !a.iter().any(|x| x == "--prompt")
+            && taimux_core::atuin::can_continue_in(&to)
+            && taimux_core::atuin::enabled()
+    });
+    if let Some(thread) = thread {
+        let line = match taimux_core::atuin::continue_line(&thread, &to) {
+            Ok(l) => l,
+            Err(why) => {
+                eprintln!("taimux handoff: atuin could not carry it over: {}", why);
+                eprintln!("taimux handoff: --prompt hands it over as a prompt instead");
+                return 1;
+            }
+        };
+        if print {
+            println!("{}", line);
+            return 0;
+        }
+        let cwd = taimux_core::agents::meta(&agent, &key).cwd;
+        return if taimux_core::tmux::open_atuin_line(&cwd, &line) {
+            0
+        } else {
+            eprintln!("taimux handoff: tmux would not open a window");
+            1
+        };
+    }
+
+    let prompt = taimux_core::handoff::build(&agent, &key, turns);
     let cmd = match taimux_core::handoff::launch(&to, &prompt) {
         Ok(c) => c,
         Err(why) => {
@@ -182,7 +215,7 @@ fn handoff_main(a: &[String]) -> i32 {
             return 1;
         }
     };
-    if a.iter().any(|x| x == "--print") {
+    if print {
         println!("{}", cmd);
         return 0;
     }

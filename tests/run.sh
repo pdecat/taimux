@@ -66,6 +66,11 @@ export TAIMUX_DAEMON=0
 # own section turns it on against a fixture.
 export TAIMUX_CLAUDE_STATUS=0
 
+# And atuin OFF, for the same reason again: with capture on, a pass lists the
+# developer's real threads, synced in from every machine they own, into the
+# fixture's past list.
+export TAIMUX_ATUIN=0
+
 PASS=0; FAIL=0
 ok() { PASS=$((PASS+1)); printf '  \033[32mok\033[0m   %s\n' "$1"; }
 no() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n       %s\n' "$1" "$2"; }
