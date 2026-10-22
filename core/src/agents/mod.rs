@@ -141,6 +141,7 @@ pub fn meta(agent: &str, key: &str) -> Meta {
 pub fn fingerprint(agent: &str, key: &str) -> Option<u64> {
     match agent {
         "opencode" => opencode::fingerprint(key),
+        crate::atuin::AGENT => crate::atuin::fingerprint(key),
         _ => std::fs::metadata(key).ok().map(|m| m.len()),
     }
 }
@@ -154,6 +155,7 @@ pub fn prose(agent: &str, key: &str, from: u64) -> Option<Prose> {
         "gemini" => gemini::prose(key, from),
         "opencode" => opencode::prose(key),
         "agy" => agy::prose(key, from),
+        crate::atuin::AGENT => crate::atuin::prose(key),
         _ => None,
     }
 }

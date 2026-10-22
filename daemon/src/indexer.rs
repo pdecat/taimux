@@ -430,6 +430,7 @@ pub fn sessions_scan(live: &[(String, PathBuf)]) {
 pub fn index_dead() {
     let work: Vec<(String, String)> = index::sessions()
         .into_iter()
+        .chain(taimux_core::atuin::threads())
         .filter(|e| e.pane == "-" && !e.key.is_empty())
         .map(|e| (e.agent, e.key))
         .collect();
@@ -437,8 +438,11 @@ pub fn index_dead() {
     // The store-backed ones stay on this thread. There is one database behind
     // all of them, and opening it from several threads at once is a risk taken
     // for no gain: a hundred indexed lookups is not where a pass spends its time.
-    let (db_backed, files): (Vec<_>, Vec<_>) =
-        work.into_iter().partition(|(agent, _)| agent == "opencode");
+    // atuin's threads go the same way, one `atuin threads show` at a time: its
+    // daemon is one process too, and only a thread that has moved on is read.
+    let (db_backed, files): (Vec<_>, Vec<_>) = work
+        .into_iter()
+        .partition(|(agent, _)| agent == "opencode" || agent == taimux_core::atuin::AGENT);
 
     // The files are where it does. A cold pass extracts the prose from a
     // gigabyte of transcripts, and it is CPU rather than disk: 27.7s of user
@@ -497,6 +501,7 @@ pub fn prune() {
     }
     let keep: std::collections::HashSet<String> = sessions
         .iter()
+        .chain(&taimux_core::atuin::threads())
         .filter(|e| !e.key.is_empty())
         .map(|e| {
             if e.pane == "-" {

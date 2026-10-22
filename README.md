@@ -1460,15 +1460,24 @@ conversations, and those of an agent taimux has no reader for. Left out:
   The listing is flat, and here those outnumbered the conversations they belong
   to five to one.
 
-The preview shows its last turns as atuin recorded them (one `atuin threads
-show`, under a tenth of a second for a thousand messages). **Enter** runs
+The indexer reads each such thread once with `atuin threads show`, and again
+only when its `updated_at` moves: what was said goes into the search index like
+any other past conversation's, so typing in the picker matches it, and its last
+turns are kept in `$XDG_RUNTIME_DIR/taimux/atuin/` for the preview, which then
+reads a file (3 ms, against 70 ms asking atuin). **Enter** runs
 `atuin resume <id> --print` and opens what it prints in a new window: atuin
 writes the conversation out as its agent's own transcript first, then picks the
 directory (the conversation's own when it exists here, else the same place in a
 checkout of the same repository, else where taimux was opened from). Once it is
 written out, the conversation is on this disk, and from the next pass on it is
-listed under its own agent instead. Searching a thread's content is not wired
-up: the row matches on what it shows.
+listed under its own agent instead.
+
+atuin is run as its own binary: where `PATH` reaches it through a mise shim, mise
+is asked once per process where the binary is, since the shim works that out
+again on every call (20 ms of a 22 ms `atuin --version`). Not through atuin's
+daemon, which answers only a client of its own exact build (`x-atuin-build`) and
+has no protocol version for anyone else to hold on to; resume, fork and `--in`
+are not the daemon's to do anyway.
 
 **A handoff that carries everything.** `Ctrl-o` normally hands over a prompt:
 the task, the git state and the last few turns, pointing at the transcript. For a

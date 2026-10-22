@@ -176,18 +176,20 @@ pub fn installed() -> Vec<&'static str> {
 }
 
 pub fn on_path(exe: &str) -> bool {
-    let Ok(path) = std::env::var("PATH") else {
-        return false;
-    };
-    path.split(':').any(|d| {
-        let p = std::path::Path::new(d).join(exe);
-        p.is_file()
-            && std::os::unix::fs::PermissionsExt::mode(&match p.metadata() {
-                Ok(m) => m.permissions(),
-                Err(_) => return false,
-            }) & 0o111
-                != 0
-    })
+    which(exe).is_some()
+}
+
+/// Where `PATH` finds an executable, or None.
+pub fn which(exe: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var("PATH").ok()?;
+    path.split(':')
+        .map(|d| std::path::Path::new(d).join(exe))
+        .find(|p| {
+            p.is_file()
+                && p.metadata().is_ok_and(|m| {
+                    std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0
+                })
+        })
 }
 
 /// What a repository says about itself, or nothing at all.

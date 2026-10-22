@@ -28,7 +28,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::agents::{Meta, Turn};
+use crate::agents::{Meta, Prose, Turn};
 use crate::index::Session;
 
 /// The agent field of a row only atuin has: `dead:atuin:<atuin id>`.
@@ -50,13 +50,45 @@ pub fn enabled() -> bool {
         && run(&["config", "get", "threads.capture"]).is_ok_and(|v| v.trim() == "true")
 }
 
+/// The atuin to run: its own binary, found once per process.
+///
+/// Through `PATH` that is often a mise shim, a link to `mise` that works out
+/// which version to run on every call: 20 ms of a 22 ms `atuin --version`,
+/// measured here, and still 20 with `MISE_OFFLINE=1`, against 2 ms for the
+/// binary itself. Asking mise where it is costs those 20 ms once.
+///
+/// Why not atuin's daemon, which answers the listing and the reading over gRPC?
+/// It answers only a client of its own exact build (`x-atuin-build`), on
+/// purpose: there is no protocol version, and the messages change between
+/// releases. A client built against one would break on the next upgrade, and
+/// resume, fork and `--in` are not the daemon's to do anyway.
+fn bin() -> &'static str {
+    static BIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| own_binary().unwrap_or_else(|| "atuin".into()))
+}
+
+fn own_binary() -> Option<String> {
+    let found = crate::handoff::which("atuin")?;
+    let target = std::fs::canonicalize(&found).ok()?;
+    if target.file_name()? != "mise" {
+        return Some(found.to_string_lossy().into_owned()); // not a shim
+    }
+    let out = Command::new(&target)
+        .args(["which", "atuin"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && Path::new(&path).is_file()).then_some(path)
+}
+
 /// atuin's stdout, or what it said went wrong.
 ///
 /// **stdin is /dev/null**, so nothing atuin runs can stop to ask: with no
 /// terminal on stdout it prints rather than runs, and a question nobody can see
 /// would hang the picker behind it.
 fn run(args: &[&str]) -> Result<String, String> {
-    let out = Command::new("atuin")
+    let out = Command::new(bin())
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -243,7 +275,9 @@ pub fn refresh() {
     let text = format!("{}{}", crate::index::header(now), body);
     if std::fs::write(&tmp, text).is_err() || std::fs::rename(&tmp, &f).is_err() {
         let _ = std::fs::remove_file(&tmp);
+        return;
     }
+    prune_turns(&body.lines().filter_map(|l| l.split('\t').nth(3)).collect());
 }
 
 /// The threads cache, as sessions.
@@ -265,14 +299,135 @@ pub fn meta(id: &str) -> Meta {
         .unwrap_or_default()
 }
 
+/// Where each atuin row's last turns are kept, so the preview reads a file
+/// rather than asking atuin every time the cursor lands on the row.
+fn turns_dir() -> PathBuf {
+    crate::paths::runtime_dir().join("atuin")
+}
+
+/// How many turns are kept. The preview and the handoff both ask for six by
+/// default, so either can be raised a long way before the file stops covering it.
+const KEPT: usize = 20;
+
+/// A thread's turns file, or None for an id that is not one: the id comes from a
+/// row, and only atuin's bare hex ever names a file here.
+fn turns_file(id: &str) -> Option<PathBuf> {
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| turns_dir().join(id))
+}
+
+/// When a thread last said something, off the threads cache: what "unchanged
+/// since the last pass" means for one, asked without calling atuin.
+pub fn fingerprint(id: &str) -> Option<u64> {
+    threads()
+        .into_iter()
+        .find(|e| e.key == id)
+        .map(|e| e.mtime.max(0) as u64)
+}
+
+/// A thread's searchable prose, whole, with its last turns kept while it is
+/// read anyway: one `atuin threads show` serves the search index and the
+/// preview both.
+pub fn prose(id: &str) -> Option<Prose> {
+    let stamp = fingerprint(id)?;
+    let text = run(&["threads", "show", id, "--style", "ndjson"]).ok()?;
+    keep_turns(id, stamp, &turns_in(&text, KEPT));
+    Some(Prose {
+        fingerprint: stamp,
+        text: prose_in(&text),
+        whole: true,
+    })
+}
+
+/// What a thread said, as the search index keeps it: the user's and the agent's
+/// messages through the same extractor every transcript goes through, so a
+/// thread and a transcript are searched alike. Tool results are left out, as
+/// they are everywhere else.
+fn prose_in(ndjson: &str) -> String {
+    let mut out = String::new();
+    for line in ndjson.lines() {
+        if matches!(
+            crate::json::first(line, "role").as_deref(),
+            Some("user" | "assistant")
+        ) {
+            crate::transcript::extract_line(line, &mut out);
+        }
+    }
+    out
+}
+
 /// The last `want` turns of a thread, oldest first, as atuin recorded them.
 ///
-/// Asked for when the preview lands on the row, so it costs one `atuin threads
-/// show`: under a tenth of a second for a thousand messages, measured here.
+/// From the turns file while the thread has not moved on since it was written,
+/// which is every time for another machine's finished conversation. Otherwise
+/// one `atuin threads show`, under a tenth of a second for a thousand messages
+/// measured here, whose turns are then kept for the next time.
 pub fn turns(id: &str, want: usize) -> Vec<Turn> {
-    run(&["threads", "show", id, "--style", "ndjson"])
-        .map(|text| turns_in(&text, want))
-        .unwrap_or_default()
+    let stamp = fingerprint(id);
+    if want <= KEPT {
+        if let Some(kept) = stamp.and_then(|s| kept_turns(id, s)) {
+            return crate::agents::tail_of(kept, want);
+        }
+    }
+    let Ok(text) = run(&["threads", "show", id, "--style", "ndjson"]) else {
+        return Vec::new();
+    };
+    let all = turns_in(&text, want.max(KEPT));
+    if let Some(s) = stamp {
+        keep_turns(id, s, &all);
+    }
+    crate::agents::tail_of(all, want)
+}
+
+/// Write a thread's turns file: `turns <stamp>`, then one turn a line, `u` or
+/// `a`, a tab, and the text, which `clean` has already flattened to one line.
+fn keep_turns(id: &str, stamp: u64, turns: &[Turn]) {
+    let Some(f) = turns_file(id) else { return };
+    let mut body = format!("turns {}\n", stamp);
+    for t in turns {
+        body.push_str(if t.you { "u\t" } else { "a\t" });
+        body.push_str(&t.text);
+        body.push('\n');
+    }
+    let _ = std::fs::create_dir_all(turns_dir());
+    let tmp = f.with_extension(format!("t{}", std::process::id()));
+    if std::fs::write(&tmp, body).is_err() || std::fs::rename(&tmp, &f).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// A thread's kept turns, while they are still the thread's: a file written
+/// before it said something new is not an answer.
+fn kept_turns(id: &str, stamp: u64) -> Option<Vec<Turn>> {
+    let text = std::fs::read_to_string(turns_file(id)?).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != format!("turns {}", stamp) {
+        return None;
+    }
+    Some(
+        lines
+            .filter_map(|l| {
+                let (who, what) = l.split_once('\t')?;
+                Some(Turn {
+                    you: who == "u",
+                    text: what.to_string(),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Drop the turns files of threads no longer on the list.
+fn prune_turns(listed: &HashSet<&str>) {
+    for e in std::fs::read_dir(turns_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !listed.contains(name.as_str()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 /// The turns of a `threads show --style ndjson`: one message a line, each with
@@ -448,5 +603,57 @@ mod tests {
             Ok("cd -- /h/r && claude --resume x")
         );
         assert!(last_line(" \n".into()).is_err());
+    }
+
+    /// The search index gets what the user and the agent said, and nothing a
+    /// tool returned.
+    #[test]
+    fn the_prose_is_what_was_said() {
+        let show = concat!(
+            r#"{"kind":"session","title":"t","preview":"not this"}"#,
+            "\n",
+            r#"{"kind":"message","role":"user","content":[{"type":"text","text":"why is md2 degraded"}]}"#,
+            "\n",
+            r#"{"kind":"message","role":"tool","content":[{"type":"text","text":"raw mdstat output"}]}"#,
+            "\n",
+            r#"{"kind":"message","role":"assistant","content":[{"type":"text","text":"A member dropped out."}]}"#,
+            "\n"
+        );
+        assert_eq!(prose_in(show), "why is md2 degraded A member dropped out. ");
+    }
+
+    /// Kept turns are the thread's only while it has not said anything since,
+    /// and a row id that is not atuin's bare hex never names a file.
+    #[test]
+    fn kept_turns_last_until_the_thread_moves_on() {
+        let _guard = crate::env::ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("taimux-atuin-{}", std::process::id()));
+        let was = std::env::var_os("XDG_RUNTIME_DIR");
+        std::env::set_var("XDG_RUNTIME_DIR", &dir);
+
+        let said = [
+            Turn {
+                you: true,
+                text: "fix it".into(),
+            },
+            Turn {
+                you: false,
+                text: "Fixed.".into(),
+            },
+        ];
+        keep_turns("01a1", 100, &said);
+        assert_eq!(kept_turns("01a1", 100).as_deref(), Some(&said[..]));
+        assert_eq!(kept_turns("01a1", 101), None, "the thread moved on");
+        assert_eq!(turns_file("../01a1"), None);
+        assert_eq!(turns_file(""), None);
+
+        prune_turns(&HashSet::new());
+        assert_eq!(kept_turns("01a1", 100), None, "pruned once off the list");
+
+        match was {
+            Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
+            None => std::env::remove_var("XDG_RUNTIME_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
