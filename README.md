@@ -1267,7 +1267,10 @@ Which conversation a pane is on is something the agent has to publish, and claud
 is the only one that does (see [In Claude Code's own words](#in-claude-codes-own-words)).
 So a **claude** session that is open in a pane is left out of this list, because
 it is already on every other one. A session belonging to any other agent is not:
-taimux cannot tell, and pretending otherwise would mean guessing.
+taimux cannot tell, and pretending otherwise would mean guessing. The exception
+is a Codex, OpenCode or Pi pane while [atuin](#atuin-threads) is capturing it,
+which can name the conversation such a pane is writing; that one leaves this list
+while it is open, as a claude one does.
 
 That is why this is "past sessions" rather than "ended" ones. It is the history,
 and a conversation you happen to be in right now is part of it.
@@ -1441,24 +1444,60 @@ instead of a prompt, and the menu says which way each target goes.
 [atuin](https://atuin.sh) 18.24 and later can capture agent sessions as
 **threads** (`[threads] capture = true` in its config, or `atuin threads
 enable`): its daemon keeps Claude Code, Codex, OpenCode and Pi conversations in
-its record store and syncs them between machines like shell history. Where it
-does, taimux uses it for the two things it cannot do from this disk alone. It
-asks the `atuin` binary for everything and never reads atuin's database, whose
-schema is atuin's business.
+its record store and syncs them between machines like shell history, and records
+which conversation forked or continued which. Where it does, taimux uses it for
+what it cannot do from this disk alone. It asks the `atuin` binary for
+everything and never reads atuin's database, whose schema is atuin's business.
 
 **Other machines' past sessions.** The past list reads each agent's files where
 they lie, so it ends at this machine, and the [ssh federation](#sessions-on-other-hosts)
 only ever asks another host about its panes. Threads only atuin has join the
-list among this machine's, by date, as `dead:atuin:<atuin id>` rows whose agent
-column reads `atuin claude`, `atuin opencode` and so on: another machine's
-conversations, and those of an agent taimux has no reader for. Left out:
+list among this machine's, as `dead:atuin:<atuin id>` rows: another machine's
+conversations, and those of an agent taimux has no reader for. The agent column
+shows their agent, and the version column the host they were recorded on
+(`claude @ha`), or `atuin` where atuin does not say. Left out:
 
 - a thread whose session is on this disk, which is already on the list under its
   own agent;
-- a thread atuin recorded under another one (a subagent, a workflow agent, an
-  OpenCode child session, a fork), which atuin's own picker hides the same way.
-  The listing is flat, and here those outnumbered the conversations they belong
-  to five to one.
+- a subagent's thread (a Task agent, a workflow agent, an OpenCode child
+  session), which atuin's own picker hides the same way. The listing is flat,
+  and here those outnumbered the conversations they work for five to one.
+
+**Forks under their originals.** A conversation forked or continued from
+another (Claude Code's own forks, `atuin resume --fork`, a continuation in
+another agent) is listed straight under the one it came from, `↳` before its
+title, whichever machine either is on: atuin links them, and a local row is
+matched to its thread by the session id atuin knows it by. A tree goes where its
+newest member would, so a month-old conversation forked an hour ago comes up
+with the fork, its age column still its own. A fork whose original is not on
+the list (open in a pane, or a subagent's) is a row of its own.
+
+**Which host.** atuin records a host only as an id, so every host's taimux
+writes its own name against that id in atuin's synced key-value store
+(namespace `taimux`), and each host reads the others' names from there: no host
+needs to be reachable for its name to show. The name is the first label of the
+hostname, or `TAIMUX_HOST` for a machine known by something else (a laptop
+named by its asset tag); a host that has not written one shows by the end of its
+id (`@41341acf`), as in atuin's own picker. This needs an atuin whose threads
+JSON carries the `host` field, which 18.24.1 does not.
+
+**Live Codex, OpenCode and Pi panes.** Those agents do not publish which
+conversation a pane is on, the way Claude Code does, but atuin records what
+each writes and where. A live pane is matched to the conversation its command
+line names (`codex resume <id>`, `opencode -s <id>`), else to the newest of
+that agent's threads in the pane's directory, on this host, that has said
+something since the process started. That is what lets `Ctrl-o` hand off such a
+pane, and what takes its conversation off the past list while it is open. Two
+panes of one agent in one directory are refused instead, since atuin's record
+says which conversation was written there and not from which pane.
+
+**atuin's search beside taimux's.** In the past list, the query also goes to
+`atuin threads search` on a worker thread, and what it finds joins the list when
+it lands, with atuin's own snippet: it matches whole words, across every
+machine, over the tool calls' input and the files they changed as well as what
+was said, which taimux's substring index does not cover. A row both found shows
+taimux's snippet, which has the words as typed. `taimux atuin-search <words>`
+prints what it would add.
 
 The indexer reads each such thread once with `atuin threads show`, and again
 only when its `updated_at` moves: what was said goes into the search index like
@@ -1493,12 +1532,15 @@ session that went different ways on two machines, for one), the reason is shown
 and `p` hands it over as a prompt instead.
 
 Nothing here happens without atuin: no `atuin` on `PATH`, capture off, or
-`TAIMUX_ATUIN=0`, and there are no atuin rows and every handoff is a prompt.
+`TAIMUX_ATUIN=0`, and there are no atuin rows, no tree, no host names and no
+atuin search, and every handoff is a prompt.
 
 | variable | default | |
 |---|---|---|
 | `TAIMUX_ATUIN` | `1` | `0` leaves atuin alone entirely |
 | `TAIMUX_ATUIN_TTL` | `30` | seconds between two listings of atuin's threads |
+| `TAIMUX_ATUIN_HITS` | `50` | most hits atuin's search adds to the past list |
+| `TAIMUX_HOST` | hostname | the name this host writes against its atuin id |
 
 ## Sessions on other hosts
 

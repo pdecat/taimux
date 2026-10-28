@@ -295,6 +295,36 @@ pub fn live_transcripts(rows: &str) -> Vec<(String, PathBuf)> {
     out
 }
 
+/// pane id, agent and session for every live Codex, OpenCode or Pi pane whose
+/// conversation atuin can name (see `atuin::live_thread`).
+///
+/// Off the same seven-field scan as `live_transcripts`. A session two panes
+/// land on is dropped for both: that is two panes of one agent in one
+/// directory, where the match is a guess and wrong for at least one of them,
+/// and a pane wrongly taken for a conversation would hide that conversation
+/// from the past list.
+pub fn live_threads(rows: &str) -> Vec<(String, String, String)> {
+    let mut found = Vec::new();
+    for line in rows.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 5 || !matches!(f[3], "codex" | "opencode" | "pi") {
+            continue;
+        }
+        let pid: i32 = f[4].parse().unwrap_or(0);
+        let cwd = std::fs::read_link(format!("/proc/{}/cwd", pid))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| f[2].to_string());
+        if let Some(t) = taimux_core::atuin::live_thread(f[3], pid, &cwd, false) {
+            found.push((f[0].to_string(), f[3].to_string(), t.session));
+        }
+    }
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (_, _, s) in &found {
+        *seen.entry(s.clone()).or_default() += 1;
+    }
+    found.into_iter().filter(|(_, _, s)| seen[s] == 1).collect()
+}
+
 /// A conversation's four cached fields, tab-separated, as the cache spells them.
 fn fields(m: &taimux_core::agents::Meta) -> String {
     format!("{}\t{}\t{}\t{}", m.cwd, m.version, m.title, m.src)
@@ -334,18 +364,30 @@ fn past_by_recency(limit: usize) -> Vec<taimux_core::agents::Past> {
 /// that has actually said something since. Keyed on "<mtime> <path>" rather than
 /// the path alone, so a conversation that has moved on is a key that is simply
 /// not there and gets read again.
-pub fn sessions_scan(live: &[(String, PathBuf)]) {
+pub fn sessions_scan(live: &[(String, PathBuf)], others: &[(String, String, String)]) {
     let f = index::sessions_file();
     if let Some(d) = f.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    // Only claude appears here: it is the one agent that publishes which
-    // conversation a pane is on, so it is the one whose sessions can be told
-    // apart from the history.
+    // Claude publishes which conversation a pane is on, so its panes come by
+    // transcript. The other agents' come from atuin (`live_threads`), by the
+    // session id it knows them by, and only where it captures them.
     let onpane: std::collections::HashMap<String, String> = live
         .iter()
         .map(|(pane, p)| (p.to_string_lossy().into_owned(), pane.clone()))
         .collect();
+    let other_pane: std::collections::HashMap<(&str, &str), &str> = others
+        .iter()
+        .map(|(pane, agent, session)| ((agent.as_str(), session.as_str()), pane.as_str()))
+        .collect();
+    let pane_of = |agent: &str, key: &str| -> String {
+        if let Some(p) = onpane.get(key) {
+            return p.clone();
+        }
+        taimux_core::atuin::thread_id(agent, key)
+            .and_then(|s| other_pane.get(&(agent, s.as_str())).map(|p| p.to_string()))
+            .unwrap_or_else(|| "-".into())
+    };
 
     let mut known: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for e in index::sessions() {
@@ -402,7 +444,7 @@ pub fn sessions_scan(live: &[(String, PathBuf)]) {
         body.push_str(&format!(
             "{}\t{}\t{}\t{}\t{}\n",
             past.mtime,
-            onpane.get(&past.key).map(|s| s.as_str()).unwrap_or("-"),
+            pane_of(past.agent, &past.key),
             past.agent,
             past.key,
             meta
@@ -430,7 +472,7 @@ pub fn sessions_scan(live: &[(String, PathBuf)]) {
 pub fn index_dead() {
     let work: Vec<(String, String)> = index::sessions()
         .into_iter()
-        .chain(taimux_core::atuin::threads())
+        .chain(taimux_core::atuin::rows())
         .filter(|e| e.pane == "-" && !e.key.is_empty())
         .map(|e| (e.agent, e.key))
         .collect();
@@ -501,7 +543,7 @@ pub fn prune() {
     }
     let keep: std::collections::HashSet<String> = sessions
         .iter()
-        .chain(&taimux_core::atuin::threads())
+        .chain(&taimux_core::atuin::rows())
         .filter(|e| !e.key.is_empty())
         .map(|e| {
             if e.pane == "-" {
@@ -576,7 +618,7 @@ pub fn pass(rows: &str, search: bool, sessions: bool) {
         }
     }
     if sessions {
-        sessions_scan(&live);
+        sessions_scan(&live, &live_threads(rows));
         // After the scan, which is what says which threads this disk already
         // has. On its own clock (TAIMUX_ATUIN_TTL), not this pass's.
         taimux_core::atuin::refresh();

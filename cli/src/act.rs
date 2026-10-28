@@ -441,12 +441,12 @@ fn plan_of(exe: &str, args: &[&str]) -> String {
 
 /// Which conversation a row is about, and which tool wrote it.
 ///
-/// Two shapes answer: a **past** row says so in its own id, and a **live claude
+/// Three shapes answer: a **past** row says so in its own id, a **live claude
 /// pane** can be resolved to the transcript it is writing (the pane map, then
-/// the argv, which is the same ladder `restart` walks). A live pane running any
-/// other agent cannot be, and that is not a gap this key can close: which
-/// conversation a pane is on is something the agent has to publish, and claude
-/// is the only one that does.
+/// the argv, which is the same ladder `restart` walks), and a **live Codex,
+/// OpenCode or Pi pane** to the conversation atuin recorded it writing. Those
+/// three agents publish nothing about it themselves, so without atuin capturing
+/// them there is nothing to go on, and the key says so.
 pub fn conversation_of(pane: &str) -> Result<(String, String), String> {
     if let Some((agent, key)) = taimux_core::index::split_past_id(pane) {
         return Ok((agent.to_string(), key.to_string()));
@@ -471,21 +471,70 @@ pub fn conversation_of(pane: &str) -> Result<(String, String), String> {
         // conversation, and saying "gone" about the second would send you
         // looking for a pane that is right there.
         .ok_or_else(|| format!("{} is not running an agent, or is not there any more", pane))?;
-    if row[3] != "claude" {
-        return Err(format!(
-            "taimux cannot tell which conversation a {} pane is on, so there is \
-             nothing to hand over. Only claude publishes that",
-            row[3]
-        ));
-    }
     let pid: i32 = row[4].parse().unwrap_or(0);
-    let cwd = std::fs::read_link(format!("/proc/{}/cwd", pid))
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| row[2].to_string());
+    let cwd = proc_cwd(pid).unwrap_or_else(|| row[2].to_string());
+    if row[3] != "claude" {
+        return live_other(row[3], pid, &cwd, &rows);
+    }
     match taimux_core::conv::resolve_from_pane(pane, &cwd, pid) {
         Some(r) => Ok(("claude".into(), r.transcript.to_string_lossy().into_owned())),
         None => Err("that pane's conversation could not be identified".into()),
     }
+}
+
+fn proc_cwd(pid: i32) -> Option<String> {
+    std::fs::read_link(format!("/proc/{}/cwd", pid))
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// The conversation a live Codex, OpenCode or Pi pane is on, as atuin recorded
+/// it: this disk's own row for it where taimux reads that agent, the atuin
+/// thread otherwise (Pi).
+///
+/// Refused when another pane of the same agent works in the same directory:
+/// atuin's record says which conversation was written there, not by which of
+/// the two, and a handoff of the wrong one is worse than none.
+fn live_other(agent: &str, pid: i32, cwd: &str, rows: &str) -> Result<(String, String), String> {
+    if !matches!(agent, "codex" | "opencode" | "pi") {
+        return Err(format!(
+            "taimux cannot tell which conversation a {} pane is on, so there is \
+             nothing to hand over: only Claude Code publishes that, and atuin \
+             captures Codex, OpenCode and Pi besides",
+            agent
+        ));
+    }
+    let twins = rows
+        .lines()
+        .map(|l| l.split('\t').collect::<Vec<_>>())
+        .filter(|f| f.len() >= 5 && f[3] == agent)
+        .filter(|f| {
+            let p: i32 = f[4].parse().unwrap_or(0);
+            proc_cwd(p).as_deref().unwrap_or(f[2]) == cwd
+        })
+        .count();
+    if twins > 1 {
+        return Err(format!(
+            "{} {} panes work in {}, and atuin's record says which conversation \
+             was written there, not from which pane",
+            twins, agent, cwd
+        ));
+    }
+    let Some(t) = taimux_core::atuin::live_thread(agent, pid, cwd, true) else {
+        return Err(format!(
+            "atuin has no {} conversation from this pane: it records one once \
+             something has been said in it, and only with thread capture on",
+            agent
+        ));
+    };
+    let own = taimux_core::index::sessions().into_iter().find(|e| {
+        e.agent == agent
+            && taimux_core::atuin::thread_id(&e.agent, &e.key).as_deref() == Some(&t.session)
+    });
+    Ok(match own {
+        Some(e) => (e.agent, e.key),
+        None => (taimux_core::atuin::AGENT.to_string(), t.id),
+    })
 }
 
 /// How a conversation reaches the agent on one line of the ctrl-o menu.

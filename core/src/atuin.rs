@@ -5,26 +5,33 @@
 //! list stops at this machine: another host's conversations are not on this
 //! disk, and the ssh federation only ever asks another host about its PANES.
 //! atuin 18.24 and later (`[threads] capture = true`) keeps those conversations
-//! in its record store and syncs them, and it can write one back out as the
-//! agent's own transcript, or carry it into a different agent with its tool
-//! calls intact.
+//! in its record store and syncs them, knows which conversation forked or
+//! continued which, and can write one back out as the agent's own transcript,
+//! or carry it into a different agent with its tool calls intact.
 //!
-//! So this does two things, both by asking the `atuin` binary rather than
+//! What taimux takes from it, all by asking the `atuin` binary rather than
 //! reading its database, whose schema is atuin's business:
 //!
 //! - **Threads only atuin has** join the past list as `dead:atuin:<atuin id>`
 //!   rows: another host's sessions, and those of agents taimux has no reader
 //!   for. A thread whose session is also on this disk is left to the row taimux
 //!   already has for it, so nothing is listed twice.
+//! - **Forks and continuations** are drawn under the conversation they came
+//!   from, whichever machine either is on.
+//! - **Which host** a thread came from, where atuin says, named through a small
+//!   table every host's taimux keeps in atuin's synced key-value store.
+//! - **Which conversation a live Codex, OpenCode or Pi pane is on**, which
+//!   those agents do not publish the way Claude Code does.
+//! - **atuin's own search**, alongside taimux's, in the past list.
 //! - **A handoff between two agents atuin knows** goes through
 //!   `atuin resume --in`, which carries the whole conversation over, where the
 //!   prompt only has room for the last few turns.
 //!
 //! Everything falls back to what taimux did before: no `atuin` on `PATH`,
-//! capture off, or `TAIMUX_ATUIN=0`, and there are no atuin rows and every
-//! handoff is a prompt.
+//! capture off, or `TAIMUX_ATUIN=0`, and there are no atuin rows, no tree, and
+//! every handoff is a prompt.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -34,20 +41,20 @@ use crate::index::Session;
 /// The agent field of a row only atuin has: `dead:atuin:<atuin id>`.
 pub const AGENT: &str = "atuin";
 
-/// Where the threads cache lives, beside the sessions cache and in its format.
-pub fn threads_file() -> PathBuf {
-    crate::paths::runtime_dir().join("threads")
-}
-
-/// Whether atuin is here and capturing threads.
+/// Whether atuin is here and capturing threads, asked once per process.
 ///
 /// Asked of atuin itself rather than read out of its config file: the setting
 /// has an older spelling under `[ai]` that atuin still honours, and which of the
-/// two wins is atuin's rule to apply, not ours to copy.
+/// two wins is atuin's rule to apply, not ours to copy. Once, because the
+/// picker asks on every search, and a capture turned on or off mid-picker is
+/// picked up by the next one.
 pub fn enabled() -> bool {
-    crate::env::on("TAIMUX_ATUIN")
-        && crate::handoff::on_path("atuin")
-        && run(&["config", "get", "threads.capture"]).is_ok_and(|v| v.trim() == "true")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::env::on("TAIMUX_ATUIN")
+            && crate::handoff::on_path("atuin")
+            && run(&["config", "get", "threads.capture"]).is_ok_and(|v| v.trim() == "true")
+    })
 }
 
 /// The atuin to run: its own binary, found once per process.
@@ -150,6 +157,32 @@ pub fn thread_id(agent: &str, key: &str) -> Option<String> {
     }
 }
 
+// ── The listing ─────────────────────────────────────────────────────────────
+
+/// One thread of atuin's listing, as much of it as taimux uses.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Thread {
+    /// atuin's id for it, the same on every machine.
+    pub id: String,
+    /// The agent's own id for the conversation.
+    pub session: String,
+    /// The agent, as taimux names agents: `claude`, not `claude-code`.
+    pub agent: String,
+    /// The thread it came out of, empty for one of its own.
+    pub parent: String,
+    /// How it came out of `parent`: `subagent`, `fork` or `continuation`.
+    pub kind: String,
+    /// The host that recorded it, as atuin's 32-hex host id. Empty where atuin
+    /// does not say, which a build without that field never does.
+    pub host: String,
+    /// When it last said something, in epoch seconds.
+    pub mtime: i64,
+    pub cwd: String,
+    pub title: String,
+    /// `t` for a title the thread recorded, `p` for its first prompt standing in.
+    pub src: String,
+}
+
 /// The value of one top-level string field of a listing line, unescaped the way
 /// every other reader here unescapes: flattened to one line of plain text.
 ///
@@ -163,8 +196,7 @@ fn field(obj: &str, key: &str) -> Option<String> {
     )))
 }
 
-/// The ids in a listing line's `children_atuin_ids`: the subagents, forks and
-/// continuations atuin recorded under that thread. atuin ids are bare hex, so
+/// The ids in a listing line's `children_atuin_ids`. atuin ids are bare hex, so
 /// there is nothing to unescape.
 fn children(line: &str) -> impl Iterator<Item = &str> {
     let needle = "\"children_atuin_ids\":[";
@@ -177,59 +209,146 @@ fn children(line: &str) -> impl Iterator<Item = &str> {
         .filter(|s| !s.is_empty())
 }
 
-/// The threads cache body for an `atuin threads list --style ndjson`: the
-/// threads that are nobody's child, leaving out every one whose session is in
-/// `local`.
+/// The threads of an `atuin threads list --style ndjson`, one per line.
 ///
-/// **Children are left out** because the listing is flat: a subagent's
-/// transcript, a workflow agent's, an OpenCode child session and a fork each
-/// come back as a thread of their own, and listed they outnumbered the
-/// conversations they belong to five to one (257 of 308 here). atuin's own
-/// picker hides them the same way, under the thread they came from.
-///
-/// One line per thread, in the sessions cache's own eight fields, so the past
-/// list reads the two files alike: `<mtime> - atuin <atuin id> <cwd> <agent>
-/// <title> <t|p>`. The version field carries the agent instead, since a thread
-/// from another machine has no version anyone here can check.
-fn cache_lines(ndjson: &str, local: &HashSet<String>) -> String {
+/// **A child that does not say what kind it is counts as a subagent**: it was
+/// captured before atuin recorded the kind, nearly all such are subagents, and
+/// atuin's own picker takes them as such. So does a thread some other one names
+/// among its children without naming a parent itself.
+fn parse_list(ndjson: &str) -> Vec<Thread> {
     let kids: HashSet<&str> = ndjson.lines().flat_map(children).collect();
-    let mut out = String::new();
-    for line in ndjson.lines() {
-        // Nested values (the token counts, the children's ids) blanked, so a
-        // field can only be read at the top level.
-        let obj = crate::json::top_level(line);
-        let Some(id) = field(&obj, "atuin_id").filter(|id| !id.is_empty()) else {
-            continue;
-        };
-        if kids.contains(id.as_str()) {
-            continue; // listed under the thread it belongs to, as atuin does
-        }
-        if field(&obj, "session_id").is_some_and(|s| local.contains(&s)) {
-            continue; // on this disk, and on the list already under its own agent
-        }
-        let mtime = field(&obj, "updated_at")
-            .and_then(|t| crate::turn::epoch_ms(&t))
-            .map_or(0, |ms| ms / 1000);
-        let harness = field(&obj, "harness").unwrap_or_default();
-        let (title, src) = match field(&obj, "title").filter(|t| !t.is_empty()) {
-            Some(t) => (t, "t"),
-            None => (
-                crate::agents::title_from_prompt(&field(&obj, "preview").unwrap_or_default()),
-                "p",
-            ),
-        };
-        out.push_str(&format!(
-            "{}\t-\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            mtime,
-            AGENT,
-            id,
-            field(&obj, "cwd").unwrap_or_default(),
-            agent_of(&harness),
-            title,
-            src
+    ndjson
+        .lines()
+        .filter_map(|line| {
+            // Nested values (the token counts, the parent's handle, the
+            // children's ids) blanked, so a field can only be read at the top.
+            let obj = crate::json::top_level(line);
+            let id = field(&obj, "atuin_id").filter(|id| !id.is_empty())?;
+            let parent = field(&obj, "parent_atuin_id").unwrap_or_default();
+            let kind = match field(&obj, "parent_kind").filter(|k| !k.is_empty()) {
+                Some(k) => k,
+                None if !parent.is_empty() || kids.contains(id.as_str()) => "subagent".into(),
+                None => String::new(),
+            };
+            let (title, src) = match field(&obj, "title").filter(|t| !t.is_empty()) {
+                Some(t) => (t, "t"),
+                None => (
+                    crate::agents::title_from_prompt(&field(&obj, "preview").unwrap_or_default()),
+                    "p",
+                ),
+            };
+            Some(Thread {
+                session: field(&obj, "session_id").unwrap_or_default(),
+                agent: agent_of(&field(&obj, "harness").unwrap_or_default()).to_string(),
+                host: field(&obj, "host").unwrap_or_default(),
+                mtime: field(&obj, "updated_at")
+                    .and_then(|t| crate::turn::epoch_ms(&t))
+                    .map_or(0, |ms| ms / 1000),
+                cwd: field(&obj, "cwd").unwrap_or_default(),
+                id,
+                parent,
+                kind,
+                title,
+                src: src.into(),
+            })
+        })
+        .collect()
+}
+
+/// Where the threads cache lives, beside the sessions cache.
+pub fn threads_file() -> PathBuf {
+    crate::paths::runtime_dir().join("threads")
+}
+
+/// The version of the threads cache format this build writes and will read.
+const FORMAT: &str = "1";
+
+/// The threads cache: a `thr <epoch> <format>` header, then one thread a line,
+/// `<id> <session> <agent> <parent> <kind> <host> <mtime> <cwd> <title> <src>`,
+/// tab-separated. Every text field went through `clean`, so none holds a tab.
+fn cache_text(threads: &[Thread], now: i64) -> String {
+    let mut s = format!("thr {} {}\n", now, FORMAT);
+    for t in threads {
+        s.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            t.id, t.session, t.agent, t.parent, t.kind, t.host, t.mtime, t.cwd, t.title, t.src
         ));
     }
-    out
+    s
+}
+
+fn parse_cache(text: &str) -> Vec<Thread> {
+    let mut lines = text.lines();
+    // A cache another build wrote is one pass of staleness, not something to
+    // misread: its fields may be elsewhere.
+    if lines.next().and_then(|h| h.split(' ').nth(2)) != Some(FORMAT) {
+        return Vec::new();
+    }
+    lines
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            (f.len() >= 10).then(|| Thread {
+                id: f[0].into(),
+                session: f[1].into(),
+                agent: f[2].into(),
+                parent: f[3].into(),
+                kind: f[4].into(),
+                host: f[5].into(),
+                mtime: f[6].parse().unwrap_or(0),
+                cwd: f[7].into(),
+                title: f[8].into(),
+                src: f[9].into(),
+            })
+        })
+        .collect()
+}
+
+/// Every thread atuin listed at the last refresh, subagents included.
+pub fn all() -> Vec<Thread> {
+    std::fs::read_to_string(threads_file())
+        .map(|t| parse_cache(&t))
+        .unwrap_or_default()
+}
+
+fn thread(id: &str) -> Option<Thread> {
+    all().into_iter().find(|t| t.id == id)
+}
+
+/// The sessions on this disk, by the id atuin knows them by.
+fn local_sessions() -> HashSet<String> {
+    crate::index::sessions()
+        .iter()
+        .filter_map(|e| thread_id(&e.agent, &e.key))
+        .collect()
+}
+
+/// The past list's atuin rows: every thread this disk lacks, except subagents,
+/// in the sessions cache's own fields so the list reads them alike. The version
+/// field carries the agent instead, since a thread from another machine has no
+/// version anyone here can check.
+///
+/// **Subagents are left out**, as atuin's own picker leaves them out: the
+/// listing is flat, and listed they outnumbered the conversations they work for
+/// five to one (257 of 308 here). Forks and continuations stay, and the list
+/// draws them under the conversation they came from.
+pub fn rows() -> Vec<Session> {
+    listed(&all(), &local_sessions())
+}
+
+fn listed(all: &[Thread], local: &HashSet<String>) -> Vec<Session> {
+    all.iter()
+        .filter(|t| t.kind != "subagent" && !local.contains(&t.session))
+        .map(|t| Session {
+            mtime: t.mtime,
+            pane: "-".into(),
+            agent: AGENT.into(),
+            key: t.id.clone(),
+            cwd: t.cwd.clone(),
+            version: t.agent.clone(),
+            title: t.title.clone(),
+            src: t.src.clone(),
+        })
+        .collect()
 }
 
 /// Seconds since a file was written, or forever when it was not.
@@ -243,10 +362,10 @@ fn age(f: &Path) -> u64 {
 
 /// Rewrite the threads cache, at most every `TAIMUX_ATUIN_TTL` seconds.
 ///
-/// Called by the indexer right after the sessions cache, which it needs: that
-/// is what says which sessions are on this disk already. With atuin absent or
-/// not capturing, the cache is still written, empty, so the next pass inside the
-/// TTL does not ask atuin again, and turning capture off empties the list
+/// Called by the indexer right after the sessions cache, which the rows need:
+/// that is what says which sessions are on this disk already. With atuin absent
+/// or not capturing, the cache is still written, empty, so the next pass inside
+/// the TTL does not ask atuin again, and turning capture off empties the list
 /// within one TTL rather than leaving yesterday's threads on it.
 ///
 /// A listing that fails keeps the cache as it was: one failed call is not
@@ -256,48 +375,402 @@ pub fn refresh() {
     if age(&f) < crate::env::num("TAIMUX_ATUIN_TTL", 30) {
         return;
     }
-    let body = if enabled() {
+    let threads = if enabled() {
         let Ok(list) = run(&["threads", "list", "--style", "ndjson"]) else {
             return;
         };
-        let local: HashSet<String> = crate::index::sessions()
-            .iter()
-            .filter_map(|e| thread_id(&e.agent, &e.key))
-            .collect();
-        cache_lines(&list, &local)
+        let threads = parse_list(&list);
+        sync_hosts(host_id_file().or_else(|| recorded_here(&threads, &local_sessions())));
+        threads
     } else {
-        String::new()
+        Vec::new()
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
     let tmp = f.with_extension(format!("t{}", std::process::id()));
-    let text = format!("{}{}", crate::index::header(now), body);
-    if std::fs::write(&tmp, text).is_err() || std::fs::rename(&tmp, &f).is_err() {
+    if std::fs::write(&tmp, cache_text(&threads, now)).is_err()
+        || std::fs::rename(&tmp, &f).is_err()
+    {
         let _ = std::fs::remove_file(&tmp);
         return;
     }
-    prune_turns(&body.lines().filter_map(|l| l.split('\t').nth(3)).collect());
-}
-
-/// The threads cache, as sessions.
-pub fn threads() -> Vec<Session> {
-    crate::index::read_sessions(&threads_file())
+    let listed = listed(&threads, &local_sessions());
+    prune_turns(&listed.iter().map(|e| e.key.as_str()).collect());
 }
 
 /// What the threads cache says about one thread.
 pub fn meta(id: &str) -> Meta {
-    threads()
-        .into_iter()
-        .find(|e| e.key == id)
-        .map(|e| Meta {
-            src: if e.src == "t" { "t" } else { "p" },
-            cwd: e.cwd,
-            version: e.version,
-            title: e.title,
+    thread(id)
+        .map(|t| Meta {
+            src: if t.src == "t" { "t" } else { "p" },
+            cwd: t.cwd,
+            version: t.agent,
+            title: t.title,
         })
         .unwrap_or_default()
 }
+
+// ── Forks and continuations ─────────────────────────────────────────────────
+
+/// For each past row, the row it was forked or continued from, where atuin
+/// recorded that and the row is on the list too.
+///
+/// `rows` is each row's agent and key. A local row is matched to its thread by
+/// the session id atuin knows it by, an atuin row by its atuin id. A fork whose
+/// original is not listed (a subagent's, or one open in a pane) is followed up
+/// to the nearest ancestor that is, and is a row of its own when none is.
+pub fn parents(rows: &[(String, String)]) -> Vec<Option<usize>> {
+    parents_in(&all(), rows)
+}
+
+fn parents_in(all: &[Thread], rows: &[(String, String)]) -> Vec<Option<usize>> {
+    let by_id: HashMap<&str, &Thread> = all.iter().map(|t| (t.id.as_str(), t)).collect();
+    let by_session: HashMap<&str, &Thread> = all
+        .iter()
+        .filter(|t| t.kind != "subagent")
+        .map(|t| (t.session.as_str(), t))
+        .collect();
+    let of: Vec<Option<&Thread>> = rows
+        .iter()
+        .map(|(agent, key)| {
+            if agent == AGENT {
+                by_id.get(key.as_str()).copied()
+            } else {
+                by_session.get(thread_id(agent, key)?.as_str()).copied()
+            }
+        })
+        .collect();
+    let row_of: HashMap<&str, usize> = of
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| Some((t.as_ref()?.id.as_str(), i)))
+        .collect();
+    of.iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let mut cur = (*t)?;
+            // Bounded: a chain of forks of forks is a handful deep, and a loop in
+            // what atuin recorded must not hang the list.
+            for _ in 0..8 {
+                if !matches!(cur.kind.as_str(), "fork" | "continuation") || cur.parent.is_empty() {
+                    return None;
+                }
+                if let Some(&j) = row_of.get(cur.parent.as_str()) {
+                    return (j != i).then_some(j);
+                }
+                cur = by_id.get(cur.parent.as_str())?;
+            }
+            None
+        })
+        .collect()
+}
+
+// ── Which host ──────────────────────────────────────────────────────────────
+
+/// The key-value namespace where every host's taimux writes its own name
+/// against its atuin host id. atuin syncs it like everything else, so each host
+/// learns the others' names without any of them being reachable from here.
+const KV: &str = "taimux";
+
+fn hosts_file() -> PathBuf {
+    crate::paths::runtime_dir().join("atuin-hosts")
+}
+
+/// This host's atuin id.
+///
+/// From the `host_id` file in atuin's data directory, which atuin moved into
+/// its own meta store but leaves in place for a downgrade, so every host that
+/// ran an older atuin still has it. Without one (a fresh install), from what
+/// atuin says recorded the threads whose sessions are on this disk, which only a
+/// build that names hosts in its listing can say.
+fn own_host() -> Option<String> {
+    static HOST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| host_id_file().or_else(|| recorded_here(&all(), &local_sessions())))
+        .clone()
+}
+
+/// The host most of this disk's own sessions were recorded on.
+fn recorded_here(all: &[Thread], local: &HashSet<String>) -> Option<String> {
+    let mut count: HashMap<&str, usize> = HashMap::new();
+    for t in all
+        .iter()
+        .filter(|t| !t.host.is_empty() && local.contains(&t.session))
+    {
+        *count.entry(t.host.as_str()).or_default() += 1;
+    }
+    count
+        .into_iter()
+        .max_by_key(|(h, n)| (*n, *h))
+        .map(|(h, _)| h.to_string())
+}
+
+/// The `host_id` file, which is in atuin's `data_dir` when its config sets one,
+/// else in the XDG default.
+fn host_id_file() -> Option<String> {
+    {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let set = run(&["config", "get", "data_dir"])
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| v.starts_with('/') || v.starts_with("~/"))
+            .map(|v| match v.strip_prefix("~/") {
+                Some(rest) => format!("{}/{}", home, rest),
+                None => v,
+            });
+        let dir = set.unwrap_or_else(|| match std::env::var("XDG_DATA_HOME") {
+            Ok(x) if !x.is_empty() => format!("{}/atuin", x),
+            _ => format!("{}/.local/share/atuin", home),
+        });
+        let id = std::fs::read_to_string(Path::new(&dir).join("host_id")).ok()?;
+        let id = id.trim().replace('-', "");
+        is_host_id(&id).then_some(id)
+    }
+}
+
+fn is_host_id(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// What this host is called on the list: `TAIMUX_HOST`, else the first label of
+/// its hostname. The variable is for a machine whose hostname is not the name it
+/// is known by (a laptop named by its asset tag, reached as something shorter).
+fn host_name() -> String {
+    if let Some(n) = crate::env::var("TAIMUX_HOST").filter(|n| !n.trim().is_empty()) {
+        return n.trim().to_string();
+    }
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .and_then(|h| h.trim().split('.').next().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// The host names atuin's key-value store holds, by host id.
+fn kv_hosts() -> HashMap<String, String> {
+    let Ok(keys) = run(&["kv", "list", "-n", KV]) else {
+        return HashMap::new();
+    };
+    keys.lines()
+        .map(str::trim)
+        .filter(|k| is_host_id(k))
+        .filter_map(|k| {
+            let name = run(&["kv", "get", "-n", KV, k]).ok()?;
+            let name = name.trim().replace('\t', " ");
+            (!name.is_empty()).then(|| (k.to_string(), name))
+        })
+        .collect()
+}
+
+/// Put this host's name in the table when it is missing or has changed, and
+/// write down the whole table for the list to read.
+fn sync_hosts(here: Option<String>) {
+    let mut names = kv_hosts();
+    if let Some(id) = here {
+        let name = host_name();
+        if !name.is_empty()
+            && names.get(&id) != Some(&name)
+            && run(&["kv", "set", "-n", KV, "-k", &id, &name]).is_ok()
+        {
+            names.insert(id, name);
+        }
+    }
+    let body: String = names
+        .iter()
+        .map(|(id, name)| format!("{}\t{}\n", id, name))
+        .collect();
+    let f = hosts_file();
+    let tmp = f.with_extension(format!("t{}", std::process::id()));
+    if std::fs::write(&tmp, body).is_err() || std::fs::rename(&tmp, &f).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn host_names() -> HashMap<String, String> {
+    std::fs::read_to_string(hosts_file())
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let (id, name) = l.split_once('\t')?;
+            Some((id.to_string(), name.to_string()))
+        })
+        .collect()
+}
+
+/// How a host shows on a row: `@name` from the table, else `@` and the last
+/// eight digits of its id, the way atuin's own picker shows one.
+fn host_label(host: &str, names: &HashMap<String, String>) -> String {
+    match names.get(host) {
+        Some(n) => format!("@{}", n),
+        None => format!("@{}", &host[host.len().saturating_sub(8)..]),
+    }
+}
+
+/// For every thread whose host atuin names, by atuin id, the label its row
+/// shows where a version would be.
+pub fn host_labels() -> HashMap<String, String> {
+    let names = host_names();
+    all()
+        .into_iter()
+        .filter(|t| !t.host.is_empty())
+        .map(|t| (t.id, host_label(&t.host, &names)))
+        .collect()
+}
+
+// ── Live panes ──────────────────────────────────────────────────────────────
+
+/// The session a live agent's command line names, where it names one:
+/// `codex resume <id>`, `opencode -s <id>` or `--session <id>`.
+fn argv_session(agent: &str, argv: &str) -> Option<String> {
+    let words: Vec<&str> = argv.split_whitespace().collect();
+    let after = |flag: &str| {
+        words
+            .iter()
+            .position(|w| *w == flag)
+            .and_then(|i| words.get(i + 1))
+            .filter(|w| !w.starts_with('-'))
+            .map(|w| w.to_string())
+    };
+    match agent {
+        "codex" => after("resume"),
+        "opencode" => after("-s").or_else(|| after("--session")).or_else(|| {
+            words
+                .iter()
+                .find_map(|w| w.strip_prefix("--session="))
+                .map(str::to_string)
+        }),
+        _ => None,
+    }
+}
+
+/// The thread a live pane's agent is writing: the one its command line names,
+/// else the newest of that agent's threads in the pane's directory, on this
+/// host, that has said something since the process started.
+///
+/// Codex, OpenCode and Pi do not publish which conversation a pane is on, the
+/// way Claude Code does, so this is a match rather than a reading: two panes of
+/// the same agent in the same directory would both land on the newer one, which
+/// is why every caller refuses a match two panes share.
+fn pick_live<'a>(
+    all: &'a [Thread],
+    agent: &str,
+    cwd: &str,
+    started: i64,
+    named: Option<&str>,
+    here: Option<&str>,
+) -> Option<&'a Thread> {
+    let mine = |t: &&Thread| {
+        t.agent == agent
+            && t.kind != "subagent"
+            && (t.host.is_empty() || here.is_none_or(|h| t.host == h))
+    };
+    if let Some(id) = named {
+        return all
+            .iter()
+            .filter(mine)
+            .find(|t| t.session == id || t.session.starts_with(id));
+    }
+    all.iter()
+        .filter(mine)
+        .filter(|t| t.cwd == cwd && t.mtime >= started - 5)
+        .max_by_key(|t| t.mtime)
+}
+
+/// The thread a live Codex, OpenCode or Pi pane is on, from the threads cache,
+/// or with `fresh` from a listing of its own when the cache has not caught up
+/// with a session that started since it was written.
+pub fn live_thread(agent: &str, pid: i32, cwd: &str, fresh: bool) -> Option<Thread> {
+    if !matches!(agent, "codex" | "opencode" | "pi") {
+        return None; // Claude Code says which conversation it is on itself
+    }
+    let named = argv_session(agent, &crate::proc::read_argv(pid).unwrap_or_default());
+    let started = crate::proc::started_epoch(pid).unwrap_or(0);
+    let here = own_host();
+    let cached = all();
+    if let Some(t) = pick_live(
+        &cached,
+        agent,
+        cwd,
+        started,
+        named.as_deref(),
+        here.as_deref(),
+    ) {
+        return Some(t.clone());
+    }
+    if !fresh || !enabled() {
+        return None;
+    }
+    let listed = parse_list(&run(&["threads", "list", "--style", "ndjson"]).ok()?);
+    pick_live(
+        &listed,
+        agent,
+        cwd,
+        started,
+        named.as_deref(),
+        here.as_deref(),
+    )
+    .cloned()
+}
+
+// ── Search ──────────────────────────────────────────────────────────────────
+
+/// What atuin's own search finds for `query`, as past-list row ids, each with
+/// the snippet that says why.
+///
+/// It is the search atuin's picker runs: every word matches a whole word,
+/// ranked by relevance, over what was said and the tool calls' input and the
+/// files they changed, on every machine. taimux's own matches whole substrings
+/// over what was said, here, so the two find different things, and the picker
+/// shows both. A hit on a session open in a pane names no row, and is dropped.
+pub fn search(query: &str) -> Vec<(String, String)> {
+    if query.split_whitespace().next().is_none() || !enabled() {
+        return Vec::new();
+    }
+    let limit = crate::env::num("TAIMUX_ATUIN_HITS", 50).to_string();
+    let Ok(out) = run(&[
+        "threads", "search", query, "--style", "ndjson", "--limit", &limit,
+    ]) else {
+        return Vec::new();
+    };
+    let local: HashMap<String, String> = crate::index::sessions()
+        .into_iter()
+        .filter(|e| e.pane == "-")
+        .filter_map(|e| {
+            Some((
+                thread_id(&e.agent, &e.key)?,
+                crate::index::past_id(&e.agent, &e.key),
+            ))
+        })
+        .collect();
+    let listed: HashSet<String> = rows().into_iter().map(|e| e.key).collect();
+    search_in(&out, &local, &listed)
+}
+
+fn search_in(
+    ndjson: &str,
+    local: &HashMap<String, String>,
+    listed: &HashSet<String>,
+) -> Vec<(String, String)> {
+    ndjson
+        .lines()
+        .filter_map(|line| {
+            // The session object comes first in a match, so its ids are the
+            // first of their names on the line.
+            let session = field(line, "session_id")?;
+            let id = field(line, "atuin_id")?;
+            let row = local.get(&session).cloned().or_else(|| {
+                listed
+                    .contains(&id)
+                    .then(|| crate::index::past_id(AGENT, &id))
+            })?;
+            let needle = "\"preview\":{\"text\":\"";
+            let at = line.find(needle)? + needle.len();
+            let snip = crate::transcript::clean(&crate::transcript::json_body(&line[at..]));
+            (!snip.is_empty()).then_some((row, snip))
+        })
+        .collect()
+}
+
+// ── What a thread said ──────────────────────────────────────────────────────
 
 /// Where each atuin row's last turns are kept, so the preview reads a file
 /// rather than asking atuin every time the cursor lands on the row.
@@ -318,10 +791,7 @@ fn turns_file(id: &str) -> Option<PathBuf> {
 /// When a thread last said something, off the threads cache: what "unchanged
 /// since the last pass" means for one, asked without calling atuin.
 pub fn fingerprint(id: &str) -> Option<u64> {
-    threads()
-        .into_iter()
-        .find(|e| e.key == id)
-        .map(|e| e.mtime.max(0) as u64)
+    thread(id).map(|t| t.mtime.max(0) as u64)
 }
 
 /// A thread's searchable prose, whole, with its last turns kept while it is
@@ -457,6 +927,8 @@ fn turns_in(ndjson: &str, want: usize) -> Vec<Turn> {
     out
 }
 
+// ── Resume, fork, continue ──────────────────────────────────────────────────
+
 /// The line that resumes a thread in its own agent: `cd -- <dir> && <agent> …`.
 ///
 /// **Not free**: a thread from another machine is written out as its agent's
@@ -498,43 +970,199 @@ mod tests {
     use super::*;
 
     const LIST: &str = concat!(
-        r#"{"harness":"claude-code","session_id":"b0d18757-0e7c","atuin_id":"01a1","children_atuin_ids":["01a2"],"cwd":"/h/ha/repo","git_branch":"main","model":"opus","started_at":"2026-10-20T09:04:47.685+00:00","updated_at":"2026-10-21T17:07:42.822+00:00","message_count":961,"tokens":{"input":5,"output":2},"title":"repo: fix the \"flaky\" test","preview":"first","last_reply":"done"}"#,
+        r#"{"harness":"claude-code","session_id":"b0d18757-0e7c","atuin_id":"01a1","host":"0189f306f8211b7b891de1e30d1c0e70","children_atuin_ids":["01a2","01a3"],"cwd":"/h/ha/repo","git_branch":"main","model":"opus","started_at":"2026-10-20T09:04:47.685+00:00","updated_at":"2026-10-21T17:07:42.822+00:00","message_count":961,"tokens":{"input":5,"output":2},"title":"repo: fix the \"flaky\" test","preview":"first","last_reply":"done"}"#,
         "\n",
-        r#"{"harness":"claude-code","session_id":"agent-a1d6","atuin_id":"01a2","children_atuin_ids":null,"cwd":"/h/ha/repo/.claude/worktrees/agent-a1d6","git_branch":"main","model":"opus","started_at":"2026-10-21T09:00:00+00:00","updated_at":"2026-10-21T09:10:00+00:00","message_count":40,"tokens":{},"title":"a subagent","preview":"p","last_reply":"r"}"#,
+        r#"{"harness":"claude-code","session_id":"agent-a1d6","atuin_id":"01a2","parent":{"harness":"claude-code","session_id":"b0d18757-0e7c"},"parent_kind":"subagent","parent_atuin_id":"01a1","root_atuin_id":"01a1","cwd":"/h/ha/repo/.claude/worktrees/agent-a1d6","updated_at":"2026-10-21T09:10:00+00:00","message_count":40,"tokens":{},"title":"a subagent","preview":"p","last_reply":"r"}"#,
         "\n",
-        r#"{"harness":"opencode","session_id":"ses_local","atuin_id":"01b1","children_atuin_ids":[],"cwd":"/h/here","git_branch":null,"model":"x","started_at":"2026-10-01T00:00:00+00:00","updated_at":"2026-10-01T00:00:00+00:00","message_count":3,"tokens":{},"title":"on this disk","preview":"p","last_reply":"r"}"#,
+        r#"{"harness":"claude-code","session_id":"f0rk","atuin_id":"01a3","parent_kind":"fork","parent_atuin_id":"01a1","root_atuin_id":"01a1","cwd":"/h/ha/repo","updated_at":"2026-10-21T18:00:00+00:00","message_count":4,"tokens":{},"title":"⑂ repo: fix the flaky test","preview":"p","last_reply":"r"}"#,
         "\n",
-        r#"{"harness":"pi","session_id":"pi-1","atuin_id":"01c1","children_atuin_ids":[],"cwd":"/h/pi","git_branch":null,"model":"x","started_at":"2026-10-02T00:00:00+00:00","updated_at":"2026-10-02T00:00:00+00:00","message_count":2,"tokens":{},"preview":"what does the \"title\": key do\nhere","last_reply":"r"}"#,
+        r#"{"harness":"opencode","session_id":"ses_local","atuin_id":"01b1","cwd":"/h/here","git_branch":null,"model":"x","updated_at":"2026-10-01T00:00:00+00:00","message_count":3,"tokens":{},"title":"on this disk","preview":"p","last_reply":"r"}"#,
+        "\n",
+        r#"{"harness":"pi","session_id":"pi-1","atuin_id":"01c1","cwd":"/h/pi","git_branch":null,"model":"x","updated_at":"2026-10-02T00:00:00+00:00","message_count":2,"tokens":{},"preview":"what does the \"title\": key do\nhere","last_reply":"r"}"#,
+        "\n",
+        r#"{"harness":"codex","session_id":"old-child","atuin_id":"01d1","cwd":"/h/c","updated_at":"2026-10-02T00:00:00+00:00","message_count":2,"tokens":{},"title":"named only by its parent","preview":"p","last_reply":"r"}"#,
+        "\n",
+        r#"{"harness":"codex","session_id":"old-parent","atuin_id":"01d0","children_atuin_ids":["01d1"],"cwd":"/h/c","updated_at":"2026-10-02T00:00:00+00:00","message_count":2,"tokens":{},"title":"old","preview":"p","last_reply":"r"}"#,
         "\n"
     );
 
-    /// A thread whose session is on this disk is left to the row taimux has, a
-    /// thread that is another's child is left to its parent, and the others
-    /// become rows in the sessions cache's own fields.
+    /// Every field the list, the tree and the host labels read, and a child
+    /// that does not say what kind it is taken for a subagent, as atuin does.
+    #[test]
+    fn the_listing_reads_into_threads() {
+        let t = parse_list(LIST);
+        assert_eq!(t.len(), 7);
+        assert_eq!(
+            t[0],
+            Thread {
+                id: "01a1".into(),
+                session: "b0d18757-0e7c".into(),
+                agent: "claude".into(),
+                parent: String::new(),
+                kind: String::new(),
+                host: "0189f306f8211b7b891de1e30d1c0e70".into(),
+                mtime: 1792602462,
+                cwd: "/h/ha/repo".into(),
+                title: "repo: fix the flaky test".into(),
+                src: "t".into(),
+            }
+        );
+        assert_eq!(
+            (t[1].kind.as_str(), t[1].parent.as_str()),
+            ("subagent", "01a1")
+        );
+        assert_eq!((t[2].kind.as_str(), t[2].parent.as_str()), ("fork", "01a1"));
+        // no title of its own: the first prompt stands in, flattened, and a key
+        // quoted inside it is not mistaken for the field
+        assert_eq!(
+            (t[4].agent.as_str(), t[4].title.as_str(), t[4].src.as_str()),
+            ("pi", "what does the title : key do here", "p")
+        );
+        // listed among another's children with no kind or parent of its own
+        assert_eq!(t[5].kind, "subagent");
+        assert_eq!(parse_cache(&cache_text(&t, 7)), t, "the cache round-trips");
+        assert!(parse_cache("thr 7 0\n01a1\tx").is_empty(), "another format");
+    }
+
+    /// A thread whose session is on this disk is left to the row taimux has,
+    /// a subagent is left out, and forks stay.
     #[test]
     fn only_threads_this_disk_lacks_are_listed() {
         let local: HashSet<String> = ["ses_local".to_string()].into();
-        let lines = cache_lines(LIST, &local);
-        let rows: Vec<Vec<&str>> = lines.lines().map(|l| l.split('\t').collect()).collect();
-        assert_eq!(rows.len(), 2, "{lines}");
+        let rows = listed(&parse_list(LIST), &local);
+        let ids: Vec<&str> = rows.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(ids, ["01a1", "01a3", "01c1", "01d0"]);
+        let r = &rows[0];
         assert_eq!(
-            rows[0],
+            (r.agent.as_str(), r.pane.as_str(), r.version.as_str()),
+            ("atuin", "-", "claude")
+        );
+    }
+
+    /// A fork hangs under the row it came from, whether that row is atuin's or
+    /// this disk's own, and a subagent's rows never become parents.
+    #[test]
+    fn a_fork_hangs_under_its_original() {
+        let all = parse_list(LIST);
+        let rows: Vec<(String, String)> = vec![
+            ("atuin".into(), "01a3".into()),
+            (
+                "claude".into(),
+                "/h/.claude/projects/p/b0d18757-0e7c.jsonl".into(),
+            ),
+            ("atuin".into(), "01c1".into()),
+            ("gemini".into(), "/g.jsonl".into()),
+        ];
+        assert_eq!(parents_in(&all, &rows), [Some(1), None, None, None]);
+        // the original is not listed: the fork is a row of its own
+        assert_eq!(parents_in(&all, &rows[..1]), [None]);
+    }
+
+    #[test]
+    fn a_host_shows_by_name_or_by_the_end_of_its_id() {
+        let names: HashMap<String, String> = [(
+            "0189f306f8211b7b891de1e30d1c0e70".to_string(),
+            "ha".to_string(),
+        )]
+        .into();
+        assert_eq!(
+            host_label("0189f306f8211b7b891de1e30d1c0e70", &names),
+            "@ha"
+        );
+        assert_eq!(
+            host_label("0189f31a1b5e76a7ad199c5e41341acf", &names),
+            "@41341acf"
+        );
+        assert!(is_host_id("0189f31a1b5e76a7ad199c5e41341acf"));
+        assert!(!is_host_id("0189f31a-1b5e"));
+    }
+
+    #[test]
+    fn a_live_agent_names_its_session_on_its_command_line_or_not_at_all() {
+        assert_eq!(
+            argv_session("codex", "node /x/codex resume 0199-abc").as_deref(),
+            Some("0199-abc")
+        );
+        assert_eq!(argv_session("codex", "codex resume --last"), None);
+        assert_eq!(
+            argv_session("opencode", "opencode -s ses_1").as_deref(),
+            Some("ses_1")
+        );
+        assert_eq!(
+            argv_session("opencode", "opencode --session=ses_2").as_deref(),
+            Some("ses_2")
+        );
+        assert_eq!(argv_session("opencode", "opencode"), None);
+        assert_eq!(argv_session("pi", "pi --session /x.jsonl"), None);
+    }
+
+    fn live(id: &str, agent: &str, cwd: &str, mtime: i64, host: &str) -> Thread {
+        Thread {
+            id: id.into(),
+            session: format!("s-{id}"),
+            agent: agent.into(),
+            cwd: cwd.into(),
+            mtime,
+            host: host.into(),
+            ..Thread::default()
+        }
+    }
+
+    /// The newest of that agent's threads in that directory that has spoken
+    /// since the process started, on this host; or the one its argv names.
+    #[test]
+    fn a_live_pane_is_matched_to_its_thread() {
+        let here = "0189f31a1b5e76a7ad199c5e41341acf";
+        let all = [
+            live("old", "codex", "/w", 900, here),
+            live("new", "codex", "/w", 1_100, here),
+            live("newer-elsewhere", "codex", "/other", 1_200, here),
+            live("other-agent", "opencode", "/w", 1_300, here),
+            live(
+                "other-host",
+                "codex",
+                "/w",
+                1_400,
+                "0189f306f8211b7b891de1e30d1c0e70",
+            ),
+        ];
+        let pick = |named: Option<&str>| {
+            pick_live(&all, "codex", "/w", 1_000, named, Some(here)).map(|t| t.id.as_str())
+        };
+        assert_eq!(pick(None), Some("new"));
+        assert_eq!(pick(Some("s-old")), Some("old"), "the command line wins");
+        // nothing said since it started: no match rather than an older one
+        assert_eq!(
+            pick_live(&all, "codex", "/w", 1_500, None, Some(here)).map(|t| t.id.as_str()),
+            None
+        );
+    }
+
+    /// A hit names the past row it belongs to: this disk's own for a local
+    /// session, the atuin row for one only atuin has, none for anything else.
+    #[test]
+    fn a_search_hit_names_its_row() {
+        let out = concat!(
+            r#"{"session":{"harness":"claude-code","session_id":"loc","atuin_id":"01e1","title":"t","preview":"x"},"score":3.2,"title":{"text":"t"},"preview":{"text":"…the hba firmware check…","matches":[[5,8]]},"message_index":4}"#,
+            "\n",
+            r#"{"session":{"harness":"claude-code","session_id":"rem","atuin_id":"01e2","title":"t","preview":"x"},"score":2.0,"title":{"text":"t"},"preview":{"text":"…on ha…","matches":[]},"message_index":1}"#,
+            "\n",
+            r#"{"session":{"harness":"claude-code","session_id":"open","atuin_id":"01e3"},"score":1.0,"title":{"text":"t"},"preview":{"text":"…in a pane…","matches":[]},"message_index":1}"#,
+            "\n"
+        );
+        let local: HashMap<String, String> =
+            [("loc".to_string(), "dead:claude:/l.jsonl".to_string())].into();
+        let listed: HashSet<String> = ["01e2".to_string()].into();
+        assert_eq!(
+            search_in(out, &local, &listed),
             [
-                "1792602462",
-                "-",
-                "atuin",
-                "01a1",
-                "/h/ha/repo",
-                "claude",
-                "repo: fix the flaky test",
-                "t"
+                (
+                    "dead:claude:/l.jsonl".to_string(),
+                    "…the hba firmware check…".to_string()
+                ),
+                ("dead:atuin:01e2".to_string(), "…on ha…".to_string()),
             ]
         );
-        // No title of its own: the first prompt stands in, flattened, and a key
-        // quoted inside it is not mistaken for the field.
-        assert_eq!(rows[1][5], "pi");
-        assert_eq!(rows[1][6], "what does the title : key do here");
-        assert_eq!(rows[1][7], "p");
     }
 
     #[test]

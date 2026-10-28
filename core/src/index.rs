@@ -392,53 +392,175 @@ pub fn dead_rows(now: i64) -> String {
         // it says so than that it looks like a box with no history in it.
         return "dead:!\t-\t-\t-\t\tdead\t-\tstill reading your conversations…\n".to_string();
     }
-    // atuin's threads go in among this machine's by date, as the history they
-    // are; the threads cache only ever holds the ones this disk lacks.
-    let mut all = sessions();
-    all.extend(crate::atuin::threads());
-    past_rows(all, now)
+    // atuin's threads go in among this machine's, as the history they are: the
+    // ones this disk lacks as rows of their own, and what it knows about forks
+    // as the tree they hang in.
+    let all: Vec<Session> = sessions()
+        .into_iter()
+        .chain(crate::atuin::rows())
+        .filter(|e| e.pane == "-")
+        .collect();
+    let keys: Vec<(String, String)> = all
+        .iter()
+        .map(|e| (e.agent.clone(), e.key.clone()))
+        .collect();
+    let parent = crate::atuin::parents(&keys);
+    past_rows(all, &parent, &crate::atuin::host_labels(), now)
 }
 
 /// One past conversation's cache entry, from whichever cache keeps its agent.
 pub fn past_session(agent: &str, key: &str) -> Option<Session> {
     let all = if agent == crate::atuin::AGENT {
-        crate::atuin::threads()
+        crate::atuin::rows()
     } else {
         sessions()
     };
     all.into_iter().find(|e| e.agent == agent && e.key == key)
 }
 
-/// The rows themselves, **newest first**, whatever order they were read in, each
-/// carrying when it last said something in the ninth field a pane row has, in
-/// epoch milliseconds, which is what the picker's by-date order sorts on.
+/// The order the past list opens in: **newest first**, each fork or
+/// continuation straight under the conversation it came from, as
+/// `(row, depth, when its whole tree last said something)`.
 ///
-/// The indexer already writes the cache newest first, and this sorts again anyway:
-/// it is the order the list opens in, a promise visible enough to be kept where it
-/// is made rather than left to whichever writer the cache last had. Same tie-break
-/// as the indexer's, so the two can never disagree about a row.
-fn past_rows(mut all: Vec<Session>, now: i64) -> String {
-    all.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.key.cmp(&b.key)));
-    let mut s = String::new();
-    for e in all {
-        if e.pane != "-" {
-            continue; // still open in a pane, and on every other list already
+/// A tree goes where its newest member would, so a conversation forked an hour
+/// ago comes up with the fork rather than at its own date a month back, and the
+/// rows under it are newest first too. Ties go by key, as the indexer breaks
+/// them. A loop in `parent` cannot hide a row: whatever no root reaches is
+/// listed as a root of its own.
+fn tree_order(mtime: &[i64], key: &[&str], parent: &[Option<usize>]) -> Vec<(usize, usize, i64)> {
+    let n = mtime.len();
+    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut roots = Vec::new();
+    for i in 0..n {
+        match parent
+            .get(i)
+            .copied()
+            .flatten()
+            .filter(|&p| p < n && p != i)
+        {
+            Some(p) => kids[p].push(i),
+            None => roots.push(i),
         }
+    }
+    // The newest moment anywhere in each row's tree, from the leaves up.
+    fn newest(
+        i: usize,
+        kids: &[Vec<usize>],
+        mtime: &[i64],
+        memo: &mut [Option<i64>],
+        depth: usize,
+    ) -> i64 {
+        if let Some(v) = memo[i] {
+            return v;
+        }
+        let mut v = mtime[i];
+        if depth < 32 {
+            for &k in &kids[i] {
+                v = v.max(newest(k, kids, mtime, memo, depth + 1));
+            }
+        }
+        memo[i] = Some(v);
+        v
+    }
+    let mut memo = vec![None; n];
+    let tree: Vec<i64> = (0..n)
+        .map(|i| newest(i, &kids, mtime, &mut memo, 0))
+        .collect();
+    let by_recency = |list: &mut Vec<usize>| {
+        list.sort_by(|&a, &b| tree[b].cmp(&tree[a]).then_with(|| key[a].cmp(key[b])));
+    };
+    by_recency(&mut roots);
+    for k in kids.iter_mut() {
+        by_recency(k);
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut seen = vec![false; n];
+    let walk = |root: usize, seen: &mut [bool], out: &mut Vec<(usize, usize, i64)>| {
+        let mut stack = vec![(root, 0usize)];
+        while let Some((i, d)) = stack.pop() {
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            out.push((i, d, tree[root]));
+            for &k in kids[i].iter().rev() {
+                stack.push((k, d + 1));
+            }
+        }
+    };
+    for &r in &roots {
+        walk(r, &mut seen, &mut out);
+    }
+    for i in 0..n {
+        if !seen[i] {
+            walk(i, &mut seen, &mut out);
+        }
+    }
+    out
+}
+
+/// The rows themselves, in `tree_order`, each carrying in the ninth field a pane
+/// row has, in epoch milliseconds, when its tree last said something: that is
+/// what the picker's by-date order sorts on, and a stable sort on it keeps a
+/// fork under its original. The age column is still each row's own.
+///
+/// A fork reads `↳ ` before its title, indented one step per generation. An
+/// atuin row shows its agent where a past row's agent goes and its host, where
+/// atuin names it, where a version would be (`claude @ha`), else `atuin`.
+fn past_rows(
+    all: Vec<Session>,
+    parent: &[Option<usize>],
+    hosts: &HashMap<String, String>,
+    now: i64,
+) -> String {
+    // Rows still open in a pane are on every other list already; a fork of one
+    // stands on its own here.
+    let keep: Vec<usize> = (0..all.len()).filter(|&i| all[i].pane == "-").collect();
+    let at: HashMap<usize, usize> = keep.iter().enumerate().map(|(j, &i)| (i, j)).collect();
+    let mtime: Vec<i64> = keep.iter().map(|&i| all[i].mtime).collect();
+    let key: Vec<&str> = keep.iter().map(|&i| all[i].key.as_str()).collect();
+    let up: Vec<Option<usize>> = keep
+        .iter()
+        .map(|&i| {
+            parent
+                .get(i)
+                .copied()
+                .flatten()
+                .and_then(|p| at.get(&p).copied())
+        })
+        .collect();
+    let mut s = String::new();
+    for (j, depth, tree) in tree_order(&mtime, &key, &up) {
+        let e = &all[keep[j]];
         let title = if e.title.is_empty() {
             "(no title)"
         } else {
             &e.title
         };
+        let title = if depth == 0 {
+            title.to_string()
+        } else {
+            format!("{}↳ {}", "  ".repeat(depth.min(4) - 1), title)
+        };
         let cwd = if e.cwd.is_empty() { "?" } else { &e.cwd };
+        let (agent, version) = if e.agent == crate::atuin::AGENT {
+            (
+                e.version.as_str(),
+                hosts
+                    .get(&e.key)
+                    .map_or(crate::atuin::AGENT, |h| h.as_str()),
+            )
+        } else {
+            (e.agent.as_str(), e.version.as_str())
+        };
         s.push_str(&format!(
             "{}\t{}\t{}\t{}\t{}\tdead\t-\t{}\t{}\n",
             past_id(&e.agent, &e.key),
             age(e.mtime, now),
             cwd,
-            e.agent,
-            e.version,
+            agent,
+            version,
             title,
-            e.mtime * 1000
+            tree * 1000
         ));
     }
     s
@@ -518,6 +640,8 @@ mod tests {
                 sess(now - 7_200, "-", "/b"),
                 sess(now - 7_200, "-", "/a"),
             ],
+            &[],
+            &HashMap::new(),
             now,
         );
         let ids: Vec<&str> = rows.lines().filter_map(|l| l.split('\t').next()).collect();
@@ -535,6 +659,55 @@ mod tests {
         let first: Vec<&str> = rows.lines().next().unwrap().split('\t').collect();
         assert_eq!(first.len(), 9);
         assert_eq!(first[8], ((now - 60) * 1000).to_string());
+    }
+
+    /// A fork goes straight under its original, and the two go where the
+    /// newer of them would: the original's age stays its own, the date the
+    /// by-date order sorts on is the fork's, and a fork of a row open in a pane
+    /// stands on its own.
+    #[test]
+    fn a_fork_is_listed_under_its_original() {
+        let now = 100_000;
+        let mut fork = sess(now - 60, "-", "01f1");
+        fork.agent = "atuin".into();
+        fork.version = "claude".into();
+        let all = vec![
+            sess(now - 7_200, "-", "/newer"),
+            sess(now - 90_000, "-", "/original"),
+            fork,
+            sess(now - 3_600, "%4", "/open"),
+            sess(now - 30, "-", "/fork-of-open"),
+        ];
+        let parent = [None, None, Some(1), None, Some(3)];
+        let hosts: HashMap<String, String> = [("01f1".to_string(), "@ha".to_string())].into();
+        let rows = past_rows(all, &parent, &hosts, now);
+        let f: Vec<Vec<&str>> = rows.lines().map(|l| l.split('\t').collect()).collect();
+        let ids: Vec<&str> = f.iter().map(|r| r[0]).collect();
+        assert_eq!(
+            ids,
+            [
+                "dead:claude:/fork-of-open",
+                "dead:claude:/original",
+                "dead:atuin:01f1",
+                "dead:claude:/newer"
+            ]
+        );
+        assert_eq!(f[1][1], "25h", "the original keeps its own age");
+        assert_eq!(
+            f[1][8],
+            ((now - 60) * 1000).to_string(),
+            "and dates by its fork"
+        );
+        assert_eq!((f[2][3], f[2][4], f[2][7]), ("claude", "@ha", "↳ t"));
+    }
+
+    /// Whatever a loop in the parents leaves unreached is still listed.
+    #[test]
+    fn a_loop_in_the_parents_hides_nothing() {
+        let order = tree_order(&[3, 2, 1], &["a", "b", "c"], &[Some(1), Some(0), None]);
+        let mut rows: Vec<usize> = order.iter().map(|o| o.0).collect();
+        rows.sort();
+        assert_eq!(rows, [0, 1, 2]);
     }
 
     #[test]

@@ -1333,7 +1333,8 @@ fn main() {
                 .filter(|(_, p)| !p.is_empty())
                 .map(|(pane, p)| (pane.to_string(), PathBuf::from(p)))
                 .collect();
-            taimux_daemon::indexer::sessions_scan(&live);
+            // The test harness's entry point: claude's map only, as handed in.
+            taimux_daemon::indexer::sessions_scan(&live, &[]);
             0
         }
         "index-dead" => {
@@ -1677,6 +1678,16 @@ fn main() {
             out.sort(); // a directory read is in no particular order
             for (pane, snip) in out {
                 println!("{}\t{}", pane, snip);
+            }
+            0
+        }
+        // What atuin's own search adds to the past list for a query, in the same
+        // two columns, best match first: the picker merges these in on a worker
+        // thread, and this is the one way to see them without driving it.
+        "atuin-search" => {
+            let q = std::env::args().skip(2).collect::<Vec<_>>().join(" ");
+            for (row, snip) in taimux_core::atuin::search(&q) {
+                println!("{}\t{}", row, snip);
             }
             0
         }

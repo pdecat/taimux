@@ -878,6 +878,14 @@ struct App {
     /// on.
     pending: Option<Receiver<Refresh>>,
     pending_since: Instant,
+    /// What atuin's own search found, and for which query: past-list row ids to
+    /// the snippet that says why. Merged into the past list's snippets only while
+    /// the query is still that one.
+    ahits: (String, HashMap<String, String>),
+    /// A search of atuin's on a worker thread, and the query it is for. One
+    /// keystroke starts one; the next drops its receiver and starts its own, so
+    /// an answer to a query nobody is typing any more is never shown.
+    apending: Option<(String, Receiver<HashMap<String, String>>)>,
     /// The client as of the last refresh, for the resize check.
     client: Option<(String, (u16, u16))>,
     /// Panes with a restart in flight, as of the last refresh.
@@ -1411,7 +1419,64 @@ impl App {
         } else {
             index::Scope::Live
         };
-        index::snippets(&index::Query::new(&self.query), scope)
+        let mut snips = index::snippets(&index::Query::new(&self.query), scope);
+        // atuin's hits where taimux's own found nothing: its search matches whole
+        // words across every machine and the tool calls too, so it finds rows
+        // this one cannot, and on a row both found, the substring hit is the one
+        // that shows the words exactly as typed.
+        if mode == Mode::Dead && self.ahits.0 == self.query {
+            for (row, snip) in &self.ahits.1 {
+                snips.entry(row.clone()).or_insert_with(|| snip.clone());
+            }
+        }
+        snips
+    }
+
+    /// Ask atuin's search about the query on a worker thread, unless it has
+    /// answered or is answering this very query already. The past list only,
+    /// past the same length gate as taimux's own search.
+    fn ask_atuin(&mut self) {
+        if self.mode != Mode::Dead
+            || !self.searching_in(Mode::Dead)
+            || self.query.chars().count() < search_min()
+            || self.ahits.0 == self.query
+            || self
+                .apending
+                .as_ref()
+                .is_some_and(|(q, _)| *q == self.query)
+        {
+            return;
+        }
+        let q = self.query.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let asked = q.clone();
+        std::thread::spawn(move || {
+            let hits = taimux_core::atuin::search(&asked).into_iter().collect();
+            let _ = tx.send(hits);
+        });
+        self.apending = Some((q, rx));
+    }
+
+    /// Take atuin's answer if it has landed. True when it is for the query on
+    /// screen, which is what tells the loop to rebuild.
+    fn take_atuin(&mut self) -> bool {
+        let Some((q, rx)) = &self.apending else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(hits) => {
+                let q = q.clone();
+                self.apending = None;
+                let now = q == self.query;
+                self.ahits = (q, hits);
+                now
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.apending = None;
+                false
+            }
+        }
     }
 
     /// Whether typing searches what was said, for the list on screen.
@@ -1450,6 +1515,7 @@ impl App {
     /// same SESSION rather than the same index. That is what `--track --id-nth=2`
     /// buys fzf, and owning the state makes it a lookup.
     fn rebuild(&mut self) {
+        self.ask_atuin();
         let on = self.selected().map(|r| r.pane_id.clone());
         self.all = self.layout(self.mode);
         self.apply_query();
@@ -1710,6 +1776,8 @@ pub fn run(src: Source) -> std::io::Result<Outcome> {
         poff_for: String::new(),
         pending: None,
         pending_since: Instant::now(),
+        ahits: (String::new(), HashMap::new()),
+        apending: None,
         client: None,
         restarting: HashSet::new(),
         live_hits: 0,
@@ -1952,6 +2020,11 @@ pub fn run(src: Source) -> std::io::Result<Outcome> {
                     break;
                 }
             }
+        }
+        // atuin's search answers on its own thread, and the rows it adds go in
+        // the same way a refresh's do: between two draws.
+        if app.take_atuin() {
+            app.rebuild();
         }
         if live && ticked.elapsed().as_secs_f32() >= refresh {
             ticked = Instant::now();
@@ -2281,6 +2354,8 @@ mod tests {
             poff_for: String::new(),
             pending: None,
             pending_since: Instant::now(),
+            ahits: (String::new(), HashMap::new()),
+            apending: None,
             client: None,
             restarting: HashSet::new(),
             live_hits: 0,

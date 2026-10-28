@@ -66,6 +66,23 @@ pub fn start_time(stat: &str) -> Option<&str> {
     rest.split_whitespace().nth(19)
 }
 
+/// When a process started, in epoch seconds: its start time over the kernel's
+/// clock rate, plus the boot time `/proc/stat` gives as `btime`. The rate is
+/// taken as 100 Hz, which `USER_HZ` is on every Linux taimux runs on; a second
+/// either way is well inside what the callers compare it against.
+pub fn started_epoch(pid: i32) -> Option<i64> {
+    let stat = fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    let ticks: i64 = start_time(&stat)?.parse().ok()?;
+    let btime: i64 = fs::read_to_string("/proc/stat")
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(btime + ticks / 100)
+}
+
 /// argv as one space-joined line, tabs flattened so it survives a TSV row.
 pub fn read_argv(pid: i32) -> Option<String> {
     let raw = fs::read(format!("/proc/{}/cmdline", pid)).ok()?;
