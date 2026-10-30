@@ -380,7 +380,14 @@ pub fn refresh() {
             return;
         };
         let threads = parse_list(&list);
-        sync_hosts(host_id_file().or_else(|| recorded_here(&threads, &local_sessions())));
+        // The listing just taken, not the cache it is about to replace, is
+        // what the last fallback reads.
+        let here = run(&["info"])
+            .ok()
+            .and_then(|out| info_host(&out))
+            .or_else(host_id_file)
+            .or_else(|| recorded_here(&threads, &local_sessions()));
+        sync_hosts(here);
         threads
     } else {
         Vec::new()
@@ -479,15 +486,30 @@ fn hosts_file() -> PathBuf {
 
 /// This host's atuin id.
 ///
-/// From the `host_id` file in atuin's data directory, which atuin moved into
-/// its own meta store but leaves in place for a downgrade, so every host that
-/// ran an older atuin still has it. Without one (a fresh install), from what
-/// atuin says recorded the threads whose sessions are on this disk, which only a
-/// build that names hosts in its listing can say.
+/// `atuin info` says, from 18.24.4 on (atuinsh/atuin#4600). An older atuin
+/// does not, and then the `host_id` file in its data directory does: atuin
+/// moved the id into its own meta store but leaves the file in place for a
+/// downgrade, so every host that ran an older atuin still has it. Failing both,
+/// what atuin says recorded the threads whose sessions are on this disk.
 fn own_host() -> Option<String> {
     static HOST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    HOST.get_or_init(|| host_id_file().or_else(|| recorded_here(&all(), &local_sessions())))
-        .clone()
+    HOST.get_or_init(here).clone()
+}
+
+fn here() -> Option<String> {
+    run(&["info"])
+        .ok()
+        .and_then(|out| info_host(&out))
+        .or_else(host_id_file)
+        .or_else(|| recorded_here(&all(), &local_sessions()))
+}
+
+/// The id on `atuin info`'s `host id:` line, where it prints one.
+fn info_host(out: &str) -> Option<String> {
+    out.lines()
+        .find_map(|l| l.trim().strip_prefix("host id:"))
+        .map(|id| id.trim().to_string())
+        .filter(|id| is_host_id(id))
 }
 
 /// The host most of this disk's own sessions were recorded on.
@@ -1075,6 +1097,23 @@ mod tests {
         );
         assert!(is_host_id("0189f31a1b5e76a7ad199c5e41341acf"));
         assert!(!is_host_id("0189f31a-1b5e"));
+    }
+
+    /// `atuin info`'s last section names this host from 18.24.4 on; before
+    /// that it has no such line, and an error in its place is not an id.
+    #[test]
+    fn atuin_info_names_this_host() {
+        let info = "Config files:\nclient config: \"/h/.config/atuin/config.toml\"\n\n\
+                    Host info:\nhost id: 0189f31a1b5e76a7ad199c5e41341acf\n";
+        assert_eq!(
+            info_host(info).as_deref(),
+            Some("0189f31a1b5e76a7ad199c5e41341acf")
+        );
+        assert_eq!(info_host("Config files:\nclient config: x\n"), None);
+        assert_eq!(
+            info_host("Host info:\nhost id: unknown (no meta store)\n"),
+            None
+        );
     }
 
     #[test]

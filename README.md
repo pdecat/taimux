@@ -1478,8 +1478,10 @@ writes its own name against that id in atuin's synced key-value store
 needs to be reachable for its name to show. The name is the first label of the
 hostname, or `TAIMUX_HOST` for a machine known by something else (a laptop
 named by its asset tag); a host that has not written one shows by the end of its
-id (`@41341acf`), as in atuin's own picker. This needs an atuin whose threads
-JSON carries the `host` field, which 18.24.1 does not.
+id (`@41341acf`), as in atuin's own picker. This needs atuin 18.24.4 or later,
+whose threads JSON carries the `host` field and whose `atuin info` prints this
+host's id ([atuinsh/atuin#4600](https://github.com/atuinsh/atuin/pull/4600));
+with an older one the rows show `atuin` there instead.
 
 **Live Codex, OpenCode and Pi panes.** Those agents do not publish which
 conversation a pane is on, the way Claude Code does, but atuin records what
