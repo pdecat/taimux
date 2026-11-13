@@ -1458,7 +1458,13 @@ shows their agent, and the version column the host they were recorded on
 (`claude @ha`), or `atuin` where atuin does not say. Left out:
 
 - a thread whose session is on this disk, which is already on the list under its
-  own agent;
+  own agent, unless atuin's copy said something more than five minutes after
+  this disk's last did. A conversation copied to another machine and carried on
+  there is still one thread, so the copy left here would stand in for it, dated
+  the day it stopped and searched only up to there: atuin's row replaces it, and
+  Enter catches this disk's copy up before resuming it. atuin keeps the host
+  that first recorded a thread, so such a row can show this machine's name;
+  its directory tells where it went on;
 - a subagent's thread (a Task agent, a workflow agent, an OpenCode child
   session), which atuin's own picker hides the same way. The listing is flat,
   and here those outnumbered the conversations they work for five to one.

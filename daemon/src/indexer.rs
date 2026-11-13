@@ -470,9 +470,8 @@ pub fn sessions_scan(live: &[(String, PathBuf)], others: &[(String, String, Stri
 /// means it is read once and never again, because a conversation nothing is
 /// running does not grow.
 pub fn index_dead() {
-    let work: Vec<(String, String)> = index::sessions()
+    let work: Vec<(String, String)> = taimux_core::atuin::merged(index::sessions())
         .into_iter()
-        .chain(taimux_core::atuin::rows())
         .filter(|e| e.pane == "-" && !e.key.is_empty())
         .map(|e| (e.agent, e.key))
         .collect();
@@ -541,9 +540,8 @@ pub fn prune() {
     if sessions.is_empty() {
         return; // nothing to judge membership against: judge nothing
     }
-    let keep: std::collections::HashSet<String> = sessions
+    let keep: std::collections::HashSet<String> = taimux_core::atuin::merged(sessions)
         .iter()
-        .chain(&taimux_core::atuin::rows())
         .filter(|e| !e.key.is_empty())
         .map(|e| {
             if e.pane == "-" {

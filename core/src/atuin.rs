@@ -15,7 +15,8 @@
 //! - **Threads only atuin has** join the past list as `dead:atuin:<atuin id>`
 //!   rows: another host's sessions, and those of agents taimux has no reader
 //!   for. A thread whose session is also on this disk is left to the row taimux
-//!   already has for it, so nothing is listed twice.
+//!   already has for it, so nothing is listed twice, unless atuin's copy went
+//!   on past this disk's: then atuin's row stands in for the stale copy.
 //! - **Forks and continuations** are drawn under the conversation they came
 //!   from, whichever machine either is on.
 //! - **Which host** a thread came from, where atuin says, named through a small
@@ -322,17 +323,95 @@ fn local_sessions() -> HashSet<String> {
         .collect()
 }
 
-/// The past list's atuin rows: every thread this disk lacks, except subagents,
-/// in the sessions cache's own fields so the list reads them alike. The version
-/// field carries the agent instead, since a thread from another machine has no
-/// version anyone here can check.
+/// How far atuin's copy of a conversation must run past this disk's before this
+/// disk's counts as left behind, in seconds. Capture trails the transcript by a
+/// moment: on poulpy no copy that was current trailed atuin's by more than 60 s,
+/// while each one continued on another machine was days behind.
+const AHEAD: i64 = 300;
+
+/// The past sessions on this disk that went on somewhere else, by the id atuin
+/// knows them by: atuin's copy has said something since this disk's newest copy
+/// last did.
+///
+/// A conversation copied to another machine and resumed there is still one
+/// thread to atuin, so the copy left here would otherwise stand in for it on the
+/// list, dated the day it stopped and searched only up to there, and resuming it
+/// would split the conversation rather than carry it on.
+///
+/// **Against the newest copy here, not each one**: a conversation can sit in
+/// two project directories (a repository renamed under it), one stale and one
+/// current, and the stale one says nothing about whether atuin is ahead. A live
+/// pane's session is never behind, since it is being written here, and a
+/// subagent's thread never stands in for anything, since it is never listed.
+fn behind(local: &[Session], threads: &[Thread]) -> HashSet<String> {
+    let mut newest: HashMap<&str, i64> = HashMap::new();
+    for t in threads.iter().filter(|t| t.kind != "subagent") {
+        let m = newest.entry(t.session.as_str()).or_insert(t.mtime);
+        *m = (*m).max(t.mtime);
+    }
+    let mut here: HashMap<String, i64> = HashMap::new();
+    for e in local {
+        let Some(id) = thread_id(&e.agent, &e.key) else {
+            continue;
+        };
+        let m = if e.pane == "-" { e.mtime } else { i64::MAX };
+        let h = here.entry(id).or_insert(m);
+        *h = (*h).max(m);
+    }
+    here.into_iter()
+        .filter(|(id, m)| {
+            newest
+                .get(id.as_str())
+                .is_some_and(|&n| n > m.saturating_add(AHEAD))
+        })
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// The sessions on this disk atuin's rows leave to this disk's own: all of
+/// them but the ones left behind.
+fn current(local: &[Session], behind: &HashSet<String>) -> HashSet<String> {
+    local
+        .iter()
+        .filter_map(|e| thread_id(&e.agent, &e.key))
+        .filter(|id| !behind.contains(id))
+        .collect()
+}
+
+/// Whether a row of this disk's is one atuin went on past.
+fn left_behind(e: &Session, behind: &HashSet<String>) -> bool {
+    e.pane == "-" && thread_id(&e.agent, &e.key).is_some_and(|id| behind.contains(&id))
+}
+
+/// The past list's atuin rows: every thread this disk lacks or has only a
+/// stale copy of, except subagents, in the sessions cache's own fields so the
+/// list reads them alike. The version field carries the agent instead, since a
+/// thread from another machine has no version anyone here can check.
 ///
 /// **Subagents are left out**, as atuin's own picker leaves them out: the
 /// listing is flat, and listed they outnumbered the conversations they work for
 /// five to one (257 of 308 here). Forks and continuations stay, and the list
 /// draws them under the conversation they came from.
 pub fn rows() -> Vec<Session> {
-    listed(&all(), &local_sessions())
+    let local = crate::index::sessions();
+    let threads = all();
+    listed(&threads, &current(&local, &behind(&local, &threads)))
+}
+
+/// This disk's sessions with atuin's rows among them, each conversation once:
+/// a copy here that atuin went on past gives way to atuin's row.
+pub fn merged(local: Vec<Session>) -> Vec<Session> {
+    merged_in(local, &all())
+}
+
+fn merged_in(local: Vec<Session>, threads: &[Thread]) -> Vec<Session> {
+    let behind = behind(&local, threads);
+    let rows = listed(threads, &current(&local, &behind));
+    local
+        .into_iter()
+        .filter(|e| !left_behind(e, &behind))
+        .chain(rows)
+        .collect()
 }
 
 fn listed(all: &[Thread], local: &HashSet<String>) -> Vec<Session> {
@@ -402,7 +481,8 @@ pub fn refresh() {
         let _ = std::fs::remove_file(&tmp);
         return;
     }
-    let listed = listed(&threads, &local_sessions());
+    let local = crate::index::sessions();
+    let listed = listed(&threads, &current(&local, &behind(&local, &threads)));
     prune_turns(&listed.iter().map(|e| e.key.as_str()).collect());
 }
 
@@ -753,9 +833,11 @@ pub fn search(query: &str) -> Vec<(String, String)> {
     ]) else {
         return Vec::new();
     };
-    let local: HashMap<String, String> = crate::index::sessions()
+    let sessions = crate::index::sessions();
+    let behind = behind(&sessions, &all());
+    let local: HashMap<String, String> = sessions
         .into_iter()
-        .filter(|e| e.pane == "-")
+        .filter(|e| e.pane == "-" && !left_behind(e, &behind))
         .filter_map(|e| {
             Some((
                 thread_id(&e.agent, &e.key)?,
@@ -1058,6 +1140,76 @@ mod tests {
         assert_eq!(
             (r.agent.as_str(), r.pane.as_str(), r.version.as_str()),
             ("atuin", "-", "claude")
+        );
+    }
+
+    /// A copy here that atuin's went on past gives way to atuin's row, while
+    /// one that is current, or only a moment behind, keeps its own. So does a
+    /// stale copy beside a current one of the same conversation, a live pane's,
+    /// and one atuin knows only as a subagent's thread, which it never lists.
+    #[test]
+    fn a_stale_copy_here_gives_way_to_atuins_row() {
+        let threads = parse_list(LIST);
+        let at = |session: &str| threads.iter().find(|t| t.session == session).unwrap().mtime;
+        let (oc, sub) = (at("ses_local"), at("agent-a1d6"));
+        let here = |agent: &str, key: &str, mtime: i64, pane: &str| Session {
+            mtime,
+            pane: pane.into(),
+            agent: agent.into(),
+            key: key.into(),
+            cwd: "/h/here".into(),
+            version: "x".into(),
+            title: "on this disk".into(),
+            src: "t".into(),
+        };
+        let oc_here = |mtime: i64, pane: &str| here("opencode", "ses_local", mtime, pane);
+        let rows = |local: Vec<Session>| -> Vec<String> {
+            merged_in(local, &threads)
+                .into_iter()
+                .map(|e| format!("{}:{}:{}", e.agent, e.key, e.mtime))
+                .filter(|k| {
+                    ["ses_local", "01b1", "a1d6", "01a2"]
+                        .iter()
+                        .any(|s| k.contains(s))
+                })
+                .collect()
+        };
+        let day = 86_400;
+        assert_eq!(
+            rows(vec![oc_here(oc, "-")]),
+            [format!("opencode:ses_local:{oc}")]
+        );
+        let lag = oc - 60;
+        assert_eq!(
+            rows(vec![oc_here(lag, "-")]),
+            [format!("opencode:ses_local:{lag}")]
+        );
+        assert_eq!(
+            rows(vec![oc_here(oc - day, "-")]),
+            [format!("atuin:01b1:{oc}")],
+            "went on elsewhere"
+        );
+        assert_eq!(
+            rows(vec![oc_here(oc - day, "-"), oc_here(oc, "-")]),
+            [
+                format!("opencode:ses_local:{}", oc - day),
+                format!("opencode:ses_local:{oc}")
+            ],
+            "a current copy beside it"
+        );
+        assert_eq!(
+            rows(vec![oc_here(oc - day, "%3")]),
+            [format!("opencode:ses_local:{}", oc - day)],
+            "open here"
+        );
+        let key = "/h/.claude/projects/p/agent-a1d6.jsonl";
+        assert_eq!(
+            rows(vec![here("claude", key, sub - day, "-"), oc_here(oc, "-")]),
+            [
+                format!("claude:{key}:{}", sub - day),
+                format!("opencode:ses_local:{oc}")
+            ],
+            "a subagent's thread"
         );
     }
 

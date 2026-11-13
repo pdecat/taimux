@@ -395,9 +395,8 @@ pub fn dead_rows(now: i64) -> String {
     // atuin's threads go in among this machine's, as the history they are: the
     // ones this disk lacks as rows of their own, and what it knows about forks
     // as the tree they hang in.
-    let all: Vec<Session> = sessions()
+    let all: Vec<Session> = crate::atuin::merged(sessions())
         .into_iter()
-        .chain(crate::atuin::rows())
         .filter(|e| e.pane == "-")
         .collect();
     let keys: Vec<(String, String)> = all
