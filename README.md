@@ -1606,6 +1606,14 @@ The dialog check is **never** skipped, `--include-busy` or not: an `Enter` sent 
 a pane showing a permission prompt picks its highlighted option and approves a
 tool call nobody approved.
 
+A pane with **no shell under claude** is never restarted. The resume command is
+typed into the shell claude leaves behind, so a pane whose own process is claude
+(opened as `tmux new-window 'claude ...'`), or a `sh -c` that exits with it,
+closes the moment claude does and takes the session with it. The plan names such
+a pane with that reason, to be restarted by hand. Should a pane still vanish
+during a run, the run says the session was **not resumed**, prints the command
+that resumes it, and counts it as lost rather than as left alone.
+
 `--include-current` takes panes **already on the installed version** as well,
 for a restart wanted for some other reason: a session reads its environment and
 some settings only when it starts (Claude Code fixes the scratchpad path it hands

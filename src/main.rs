@@ -287,7 +287,7 @@ fn restart_main(o: &taimux_cli::restart::Opts, go: bool, ask: bool) -> i32 {
         }
     }
     println!();
-    let (mut ok, mut bad) = (0, 0);
+    let (mut ok, mut bad, mut lost) = (0, 0, 0);
     // Background sessions already respawned by this run, and whether that
     // worked: two panes showing one session both get attached again, but the
     // session is respawned once.
@@ -300,13 +300,27 @@ fn restart_main(o: &taimux_cli::restart::Opts, go: bool, ask: bool) -> i32 {
         // runs a shell. See `restarting`.
         let _held = taimux_core::restarting::Held::begin(&g.pane);
         match &g.respawn {
-            None => {
-                if !taimux_cli::restart::restart_pane(&g.pane, g.pid, &g.cmd) {
+            None => match taimux_cli::restart::restart_pane(&g.pane, g.pid, &g.cmd) {
+                taimux_cli::restart::Outcome::Typed => {}
+                taimux_cli::restart::Outcome::StillRunning => {
                     println!("did not exit, left alone");
                     bad += 1;
                     continue;
                 }
-            }
+                taimux_cli::restart::Outcome::PaneGone { dead } => {
+                    println!("{}", taimux_cli::restart::lost_line(g, dead));
+                    lost += 1;
+                    continue;
+                }
+                taimux_cli::restart::Outcome::TypeFailed => {
+                    println!(
+                        "exited, but typing the resume command failed: resume it with `{}` in {}",
+                        g.cmd, g.cwd
+                    );
+                    bad += 1;
+                    continue;
+                }
+            },
             Some(job) => {
                 // Respawned first and the pane touched after, so a refusal
                 // leaves the pane exactly as it was, still showing the session.
@@ -455,8 +469,8 @@ fn restart_main(o: &taimux_cli::restart::Opts, go: bool, ask: bool) -> i32 {
             }
         }
     }
-    println!("\n{} restarted, {} needing a look", ok, bad);
-    if bad == 0 {
+    println!("\n{}", taimux_cli::restart::summary(ok, bad, lost));
+    if bad == 0 && lost == 0 {
         0
     } else {
         1
