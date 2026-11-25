@@ -9,8 +9,11 @@
 //!
 //! 1. **Not this pane.** Restarting the pane taimux is running in would kill
 //!    taimux mid-restart.
-//! 2. **Only a stale version.** A pane already on the installed version has
-//!    nothing to gain from being interrupted.
+//! 2. **Only a stale version**, unless `--include-current`. A pane already on
+//!    the installed version has nothing to gain from being interrupted, as far as
+//!    the version goes. The flag is for a restart wanted for another reason, a
+//!    changed environment or setting that only a new process picks up, and it
+//!    lifts this guard alone: every other one below still applies.
 //! 3. **Idle**, unless `--include-busy`. A turn in flight is work in progress.
 //! 4. **A conversation that could be identified**, from the ladder in `conv`.
 //! 5. **No dialog on screen**, ever, even with `--include-busy`: a half-answered
@@ -343,6 +346,9 @@ pub struct Plan {
 
 pub struct Opts {
     pub include_busy: bool,
+    /// Also restart panes already on the installed version (`--include-current`).
+    /// Lifts the version guard and nothing else.
+    pub include_current: bool,
     pub only_panes: Vec<String>,
     pub force_transcript: Option<String>,
     pub self_pane: String,
@@ -511,7 +517,7 @@ pub fn plan(
             None => ver,
         };
 
-        if ver == newver {
+        if ver == newver && !o.include_current {
             continue; // nothing to gain from interrupting it
         }
         if id == o.self_pane {
@@ -590,13 +596,22 @@ pub fn plan(
                 pid,
                 cmd: format!("command claude attach {}", a.id),
                 title: title.to_string(),
-                via: format!(
-                    "{} -> {}, background session {}, {}",
-                    ver,
-                    newver,
-                    a.id,
-                    st.as_str()
-                ),
+                via: if ver == newver {
+                    format!(
+                        "{}, already current, background session {}, {}",
+                        ver,
+                        a.id,
+                        st.as_str()
+                    )
+                } else {
+                    format!(
+                        "{} -> {}, background session {}, {}",
+                        ver,
+                        newver,
+                        a.id,
+                        st.as_str()
+                    )
+                },
                 respawn: Some(a.id.clone()),
             });
             continue;
@@ -650,7 +665,11 @@ pub fn plan(
             pid,
             cmd,
             title: title.to_string(),
-            via: format!("{} -> {}, {}, {}", ver, newver, via, st.as_str()),
+            via: if ver == newver {
+                format!("{}, already current, {}, {}", ver, via, st.as_str())
+            } else {
+                format!("{} -> {}, {}, {}", ver, newver, via, st.as_str())
+            },
             respawn: None,
         });
     }
@@ -1600,6 +1619,7 @@ mod plan_tests {
     fn opts() -> Opts {
         Opts {
             include_busy: false,
+            include_current: false,
             only_panes: Vec::new(),
             force_transcript: None,
             self_pane: String::new(),
@@ -2224,6 +2244,102 @@ mod plan_tests {
         let p = plan_of(&fake(), &o);
         assert!(p.go.is_empty());
         assert!(p.skipped.is_empty()); // %1 was not considered at all
+    }
+
+    /// --include-current takes a pane already on the installed version too, for a
+    /// restart wanted for some other reason, and says in the plan that it is
+    /// current rather than pretending to an upgrade.
+    #[test]
+    fn include_current_also_plans_a_pane_already_on_the_installed_version() {
+        let mut e = fake();
+        e.resolved
+            .insert("%2".into(), Ok("/t/b.jsonl\tpane map".to_string()));
+        assert_eq!(plan_of(&e, &opts()).go.len(), 1);
+
+        let mut o = opts();
+        o.include_current = true;
+        let p = plan_of(&e, &o);
+        assert_eq!(p.go.len(), 2, "{:?}", p.skipped);
+        assert_eq!(p.go[0].via, "2.1.100 -> 2.1.258, pane map, idle");
+        assert_eq!(p.go[1].pane, "%2");
+        assert_eq!(p.go[1].cmd, "command claude --resume /t/b.jsonl");
+        assert_eq!(p.go[1].via, "2.1.258, already current, pane map, idle");
+        assert!(p.skipped.is_empty());
+    }
+
+    /// It lifts the version guard and nothing else: a busy current pane, one
+    /// with a dialog up and the pane taimux runs in are all still left alone,
+    /// each with its reason, and a pane showing a background session goes the
+    /// way it would if it were behind, its worker respawned.
+    #[test]
+    fn include_current_keeps_every_other_guard() {
+        let mut o = opts();
+        o.include_current = true;
+
+        let mut e = fake();
+        e.resolved
+            .insert("%2".into(), Ok("/t/b.jsonl\tpane map".to_string()));
+        e.screens
+            .insert("%2".into(), "Twisting… (35s · ↓ 1.6k tokens)\n❯ \n".into());
+        let p = plan_of(&e, &o);
+        assert_eq!(p.go.len(), 1);
+        assert!(
+            p.skipped
+                .iter()
+                .any(|s| s.starts_with("%2") && s.contains("rerun when idle, or --include-busy")),
+            "{:?}",
+            p.skipped
+        );
+
+        let mut e = fake();
+        e.resolved
+            .insert("%2".into(), Ok("/t/b.jsonl\tpane map".to_string()));
+        e.screens
+            .insert("%2".into(), "output\n\nDo you want to proceed?\n".into());
+        let mut ob = opts();
+        ob.include_current = true;
+        ob.include_busy = true; // the dialog check is never skipped
+        let p = plan_of(&e, &ob);
+        assert!(p.go.iter().all(|g| g.pane != "%2"), "{:?}", p.skipped);
+        assert!(
+            p.skipped
+                .iter()
+                .any(|s| s.starts_with("%2") && s.contains("a dialog is waiting for an answer")),
+            "{:?}",
+            p.skipped
+        );
+
+        let mut e = fake();
+        e.resolved
+            .insert("%2".into(), Ok("/t/b.jsonl\tpane map".to_string()));
+        let mut os = opts();
+        os.include_current = true;
+        os.self_pane = "%2".into();
+        let p = plan_of(&e, &os);
+        assert_eq!(p.go.len(), 1);
+        assert!(
+            p.skipped
+                .iter()
+                .any(|s| s.starts_with("%2") && s.contains("this pane: restart it by hand")),
+            "{:?}",
+            p.skipped
+        );
+
+        let mut e = fake();
+        e.away
+            .insert(22, ("880ae832".into(), "2.1.258".into(), None));
+        assert!(plan_of(&e, &opts()).go.iter().all(|g| g.pane != "%2"));
+        let p = plan_of(&e, &o);
+        let g =
+            p.go.iter()
+                .find(|g| g.pane == "%2")
+                .unwrap_or_else(|| panic!("%2 not planned: {:?}", p.skipped));
+        assert_eq!(g.respawn.as_deref(), Some("880ae832"));
+        assert_eq!(g.cmd, "command claude attach 880ae832");
+        assert_eq!(
+            g.via,
+            "2.1.258, already current, background session 880ae832, idle"
+        );
     }
 
     #[test]

@@ -1320,6 +1320,7 @@ fn main() {
             let a: Vec<String> = std::env::args().skip(2).collect();
             let mut o = taimux_cli::restart::Opts {
                 include_busy: false,
+                include_current: false,
                 only_panes: Vec::new(),
                 force_transcript: None,
                 self_pane: std::env::var("TMUX_PANE").unwrap_or_default(),
@@ -1335,6 +1336,7 @@ fn main() {
                         ask = false;
                     }
                     "--include-busy" => o.include_busy = true,
+                    "--include-current" => o.include_current = true,
                     "--pane" => {
                         i += 1;
                         o.only_panes.push(a.get(i).cloned().unwrap_or_default());
@@ -1730,6 +1732,7 @@ fn help() -> String {
          \n\
          print-cmds      which conversation each claude pane is on\n\
          restart [-n]    restart idle claude panes on their own conversation\n\
+         \x20               --include-current: also panes already on the installed version\n\
          resurrect       rewrite a tmux-resurrect save to resume conversations\n\
          \n\
          index [--force] one indexing pass: transcripts, sessions, past rows\n\
