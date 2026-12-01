@@ -51,6 +51,8 @@ pub struct Own {
     /// pane only shows, the background worker's. Its binary is the version a
     /// row reports.
     pub pid: i32,
+    /// The session's name, as agent view lists it, or empty.
+    pub name: String,
     /// The background job, the id `claude attach` takes, or empty for an
     /// interactive session. Not always its session id's prefix: a job started by
     /// resuming a conversation runs under that conversation's id.
@@ -181,6 +183,7 @@ fn judge(f: Fields, pid: i32, started: Option<&str>, via: Via) -> Verdict {
             cwd: f.cwd.unwrap_or_default(),
             at: f.at.unwrap_or(0),
             pid,
+            name: f.name.unwrap_or_default(),
             job: f.job_id.unwrap_or_default(),
             via,
         }),
@@ -330,8 +333,37 @@ fn named(label: &str, dir: &Path) -> Option<Own> {
 /// The one session file `want` picks whose process is still there to vouch for
 /// it. Two picks name neither.
 fn live(dir: &Path, via: Via, want: impl Fn(&Fields) -> bool) -> Option<Own> {
-    let mut hit = None;
-    for e in std::fs::read_dir(dir).ok()?.flatten() {
+    let mut all = each(dir, via, want);
+    if all.len() == 1 {
+        all.pop()
+    } else {
+        None
+    }
+}
+
+/// Every background session running now, each vouched for by its own process:
+/// the files of kind `bg`, which are keyed by the worker's pid and name no pane.
+///
+/// What `restart` respawns when no pane shows one, so it asks the files rather
+/// than `/proc`: a worker runs as `claude bg-spare`, with its version, not
+/// `claude`, for a process name.
+pub fn background() -> Vec<Own> {
+    if !crate::env::on("TAIMUX_CLAUDE_STATUS") {
+        return Vec::new();
+    }
+    each(&sessions_dir(), Via::OwnFile, |f| {
+        f.kind.as_deref() == Some("bg")
+    })
+}
+
+/// Every session file `want` picks whose process is still there to vouch for
+/// it, by pid.
+fn each(dir: &Path, via: Via, want: impl Fn(&Fields) -> bool) -> Vec<Own> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let Some(pid) = name
             .strip_suffix(".json")
@@ -349,13 +381,44 @@ fn live(dir: &Path, via: Via, want: impl Fn(&Fields) -> bool) -> Option<Own> {
         // its process has to be there to vouch for the file
         let Some(now) = started(pid) else { continue };
         if let Verdict::Own(o) = judge(f, pid, Some(&now), via) {
-            if hit.is_some() {
-                return None;
-            }
-            hit = Some(o);
+            out.push(o);
         }
     }
-    hit
+    out.sort_by_key(|o| o.pid);
+    out
+}
+
+/// What a background job had going when its state last changed, from the
+/// supervisor's own record of it, `<config>/jobs/<id>/state.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InFlight {
+    /// Work a turn started and left running: a shell, a subagent, a monitor.
+    /// The same thing `Stop`'s `background_tasks` lists for a session in a
+    /// pane, and dies with the worker the same way.
+    pub tasks: i64,
+    /// Replies saved for the session's next start, which a respawn sends.
+    pub queued: i64,
+}
+
+/// `None` when the record cannot be read or keeps no `inFlight`, which is not
+/// the same as nothing in flight.
+pub fn in_flight(job: &str) -> Option<InFlight> {
+    if job.is_empty() || job.contains('/') || job.starts_with('.') {
+        return None;
+    }
+    let p = crate::conv::claude_dir()
+        .join("jobs")
+        .join(job)
+        .join("state.json");
+    in_flight_of(&std::fs::read_to_string(p).ok()?)
+}
+
+fn in_flight_of(state: &str) -> Option<InFlight> {
+    let m = json::member(state, "inFlight")?;
+    Some(InFlight {
+        tasks: json::number(m, "tasks").unwrap_or(0),
+        queued: json::number(m, "queued").unwrap_or(0),
+    })
 }
 
 /// How long one `claude agents --json` answers for. Only a file in a shape this
@@ -504,6 +567,32 @@ mod tests {
         assert_eq!(judge(f, 7, Some("99"), Via::OwnFile), Verdict::Unfamiliar);
     }
 
+    /// Measured on live records (2.1.258 to 2.1.333): `tasks` counts what a turn
+    /// left running (`kinds: ["local_bash"]`), `queued` the replies saved for
+    /// the next start. A record keeping no `inFlight` says nothing either way.
+    #[test]
+    fn a_job_record_says_what_it_left_in_flight() {
+        let rec = r#"{"state":"done","intent":"say \"inFlight\":{\"tasks\":9}",
+                      "inFlight":{"tasks":1,"queued":0,"kinds":["local_bash"]}}"#;
+        assert_eq!(
+            in_flight_of(rec),
+            Some(InFlight {
+                tasks: 1,
+                queued: 0
+            })
+        );
+        assert_eq!(
+            in_flight_of(r#"{"inFlight":{"tasks":0,"queued":1,"kinds":[],"drainableMonitors":0}}"#),
+            Some(InFlight {
+                tasks: 0,
+                queued: 1
+            })
+        );
+        assert_eq!(in_flight_of(r#"{"inFlight":null}"#), None);
+        assert_eq!(in_flight_of("{}"), None);
+        assert_eq!(in_flight("../etc"), None);
+    }
+
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("taimux-status-{}-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -518,6 +607,50 @@ mod tests {
 
     fn no_cli(_: i32) -> Option<Own> {
         panic!("the CLI was asked when the file answered")
+    }
+
+    /// What `restart` respawns when no pane shows it: every file of kind `bg`
+    /// whose process is still there, and nothing else.
+    #[test]
+    fn the_background_sessions_are_the_live_bg_files() {
+        let d = tmp("background");
+        let (pid, start) = me();
+        let bg = |pid: i32, start: &str, extra: &str| {
+            file(pid, start, "idle", None).replace(
+                "\"kind\":\"interactive\"",
+                &format!("\"kind\":\"bg\"{extra}"),
+            )
+        };
+        let is_bg = |f: &Fields| f.kind.as_deref() == Some("bg");
+        std::fs::write(
+            d.join(format!("{pid}.json")),
+            bg(
+                pid,
+                &start,
+                ",\"jobId\":\"880ae832\",\"name\":\"billing: accounts\"",
+            ),
+        )
+        .unwrap();
+        // one whose worker has gone
+        std::fs::write(
+            d.join("9999999.json"),
+            bg(9_999_999, "1", ",\"jobId\":\"deadbeef\""),
+        )
+        .unwrap();
+        let all = each(&d, Via::OwnFile, is_bg);
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(
+            (all[0].job.as_str(), all[0].name.as_str(), all[0].pid),
+            ("880ae832", "billing: accounts", pid)
+        );
+        // an interactive session is not one
+        std::fs::write(
+            d.join(format!("{pid}.json")),
+            file(pid, &start, "idle", None),
+        )
+        .unwrap();
+        assert!(each(&d, Via::OwnFile, is_bg).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Against a real process, this one, since the start-time check reads /proc.

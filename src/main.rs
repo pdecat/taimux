@@ -258,7 +258,7 @@ fn restart_main(o: &taimux_cli::restart::Opts, go: bool, ask: bool) -> i32 {
         &agents,
     );
     print!("{}", taimux_cli::restart::render(&plan));
-    if plan.go.is_empty() {
+    if plan.go.is_empty() && plan.go_bg.is_empty() {
         return 0;
     }
     if !go {
@@ -271,7 +271,7 @@ fn restart_main(o: &taimux_cli::restart::Opts, go: bool, ask: bool) -> i32 {
             println!("\ndry run, no terminal to ask on. pass -y to restart.");
             return 0;
         };
-        let n = plan.go.len();
+        let n = plan.go.len() + plan.go_bg.len();
         print!(
             "\nrestart {} session{}? [Y/n] ",
             n,
@@ -409,6 +409,48 @@ fn restart_main(o: &taimux_cli::restart::Opts, go: bool, ask: bool) -> i32 {
             }
             None => {
                 println!("exited but did not come back, check the pane");
+                bad += 1;
+            }
+        }
+    }
+    // Background sessions no pane shows: the respawn is all there is to do,
+    // and the new worker, found by its job id, says which version it came up on.
+    for b in &plan.go_bg {
+        print!("respawning {} ({}) ... ", b.id, b.name);
+        let _ = std::io::stdout().flush();
+        if let Err(why) = taimux_cli::restart::respawn(&plan.launcher, &b.id) {
+            println!("refused: {}", why);
+            bad += 1;
+            continue;
+        }
+        let mut worker = None;
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(500));
+            worker = taimux_core::status::background()
+                .into_iter()
+                .find(|o| o.pid != b.pid && (o.job == b.id || o.session_id.starts_with(&b.id)))
+                .map(|o| o.pid);
+            if worker.is_some() {
+                break;
+            }
+        }
+        let wver = worker.and_then(|w| {
+            taimux_cli::restart::version_of_pid(w, &taimux_cli::restart::versions_dir())
+        });
+        match (worker, wver) {
+            (Some(w), Some(v)) if v == plan.newver => {
+                println!("respawned on {} (worker pid {})", v, w);
+                ok += 1;
+            }
+            (Some(w), Some(v)) => {
+                println!(
+                    "respawned on {} (worker pid {}), still not {}: the background service has not taken the update yet",
+                    v, w, plan.newver
+                );
+                bad += 1;
+            }
+            _ => {
+                println!("respawned, but no new worker showed up: claude agents says where it is");
                 bad += 1;
             }
         }

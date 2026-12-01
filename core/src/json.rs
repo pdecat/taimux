@@ -156,6 +156,60 @@ pub fn objects(text: &str) -> Vec<&str> {
     out
 }
 
+/// The object or array a top-level key of `obj` holds, as its own text.
+///
+/// Read with the same structure `walk` sees, so a key quoted inside some string
+/// value, or the same key one level down, is not mistaken for it: a job record
+/// keeps the prompt it was started with, and a prompt can say anything.
+pub fn member<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
+    let want = format!("\"{}\"", key);
+    let (mut opened, mut last, mut colon) = (None::<usize>, None::<(usize, usize)>, false);
+    let (mut start, mut found) = (None::<usize>, None::<(usize, usize)>);
+    let mut was_in = false;
+    walk(obj, |i, b, depth, s| {
+        if found.is_some() {
+            return;
+        }
+        // a string at depth 1 closed on the byte before this one
+        if was_in && !s {
+            if let Some(from) = opened.take() {
+                last = Some((from, i));
+                colon = false;
+            }
+        }
+        was_in = s;
+        if s {
+            return;
+        }
+        if let Some(from) = start {
+            if depth == 2 && (b == b'}' || b == b']') {
+                found = Some((from, i));
+            }
+            return;
+        }
+        if depth != 1 {
+            return;
+        }
+        match b {
+            b'"' => opened = Some(i),
+            b':' => colon = true,
+            b'{' | b'[' => {
+                if colon && last.is_some_and(|(f, e)| obj[f..e] == want) {
+                    start = Some(i);
+                }
+                last = None;
+                colon = false;
+            }
+            b',' => {
+                last = None;
+                colon = false;
+            }
+            _ => {}
+        }
+    });
+    found.map(|(a, b)| &obj[a..=b])
+}
+
 /// An object with every nested value replaced by `null`, so a field can only be
 /// read at the top level.
 ///
@@ -185,6 +239,27 @@ mod tests {
         assert_eq!(number(r#"{"pid":"67279"}"#, "pid"), None);
         // a quoted mention first, then the real field
         assert_eq!(number(r#"{"k":["pid"],"pid":12}"#, "pid"), Some(12));
+    }
+
+    /// The member itself, not a mention of its name in some string, and not a
+    /// key of the same name one level down.
+    #[test]
+    fn a_member_is_read_at_the_top_level_only() {
+        let t = r#"{"intent":"say \"inFlight\":{\"tasks\":9}","x":{"inFlight":{"tasks":7}},
+                    "inFlight":{"tasks":1,"queued":0,"kinds":["local_bash"]},"n":2}"#;
+        assert_eq!(
+            member(t, "inFlight"),
+            Some(r#"{"tasks":1,"queued":0,"kinds":["local_bash"]}"#)
+        );
+        assert_eq!(member(t, "x"), Some(r#"{"inFlight":{"tasks":7}}"#));
+        assert_eq!(
+            member(r#"{"k":[1,{"a":[2]}],"z":0}"#, "k"),
+            Some(r#"[1,{"a":[2]}]"#)
+        );
+        // a scalar, a null and an absent key are not members to read
+        assert_eq!(member(r#"{"inFlight":null}"#, "inFlight"), None);
+        assert_eq!(member(r#"{"n":2}"#, "inFlight"), None);
+        assert_eq!(member(r#"{"n":2}"#, "n"), None);
     }
 
     #[test]

@@ -98,7 +98,8 @@ pub fn report_failed_child(what: &str, e: &std::io::Error) {
     let _ = read_one_key();
 }
 
-/// The pane lines of a plan, without its detail lines or its skip list.
+/// The pane lines of a plan, and the line of each background session no pane
+/// shows, without their detail lines or the skip list.
 ///
 /// The detail lines are indented further and the skip list sits past the
 /// `skipped (` heading, so this is a state machine over two headings rather than
@@ -114,7 +115,8 @@ fn plan_panes(plan: &str) -> Vec<&str> {
         if l.starts_with("skipped (") {
             on = false;
         }
-        if on && l.starts_with("  %") {
+        // a pane's line, or a background session's that no pane shows
+        if on && l.starts_with("  ") && !l.starts_with("   ") {
             out.push(l);
         }
     }
@@ -641,34 +643,39 @@ mod tests {
 
     const PLAN: &str = "claude: 2.1.258 installed at /l/claude\n\
                         \n\
-                        to restart (2):\n\
+                        to restart (3):\n\
                         \x20 %19   platform:4.1   a title\n\
                         \x20       2.1.100 -> 2.1.258, pane map, idle\n\
                         \x20       command claude --resume /t.jsonl\n\
                         \x20 %23   platform:4.5   another\n\
                         \x20       2.1.100 -> 2.1.258, pane map, idle\n\
                         \x20       command claude\n\
+                        \x20 f3836aef background     a job\n\
+                        \x20       2.1.100 -> 2.1.258, no pane, idle\n\
+                        \x20       claude respawn f3836aef\n\
                         \n\
                         skipped (3):\n\
                         \x20 %77 main:1.1  2.1.100, run: rerun when idle\n";
 
-    /// The pane lines only: the detail lines are indented further and the skip
-    /// list sits past its own heading, so a guess at indentation would take
-    /// either of them.
+    /// The pane lines only, and the line of each background session no pane
+    /// shows: the detail lines are indented further and the skip list sits
+    /// past its own heading, so a guess at indentation would take either of
+    /// them.
     #[test]
     fn only_the_pane_lines_of_the_plan_are_shown() {
         assert_eq!(
             plan_panes(PLAN),
             vec![
                 "  %19   platform:4.1   a title",
-                "  %23   platform:4.5   another"
+                "  %23   platform:4.5   another",
+                "  f3836aef background     a job"
             ]
         );
     }
 
     #[test]
     fn the_counts_come_off_the_headings() {
-        assert_eq!(count_in(PLAN, "to restart ("), Some(2));
+        assert_eq!(count_in(PLAN, "to restart ("), Some(3));
         assert_eq!(count_in(PLAN, "skipped ("), Some(3));
         assert_eq!(count_in("nothing to restart.\n", "to restart ("), None);
     }

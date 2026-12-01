@@ -319,10 +319,22 @@ pub struct Planned {
     pub respawn: Option<String>,
 }
 
+/// A background session no pane shows, which the plan will respawn.
+pub struct PlannedBg {
+    /// The id `claude respawn` takes.
+    pub id: String,
+    /// Its worker now.
+    pub pid: i32,
+    pub name: String,
+    pub via: String,
+}
+
 pub struct Plan {
     pub newver: String,
     pub launcher: String,
     pub go: Vec<Planned>,
+    /// Background sessions no pane shows: see `plan`.
+    pub go_bg: Vec<PlannedBg>,
     pub skipped: Vec<String>,
     /// Set when at least one pane was skipped for being unresolvable, which gets
     /// its own paragraph: it is the one skip the reader can act on.
@@ -366,6 +378,11 @@ pub trait Env {
     fn elsewhere(&self, _pane: &str, _pid: i32) -> Option<Elsewhere> {
         None
     }
+    /// Every background session running now, whether a pane shows it or not.
+    /// None by default, and for every fixture that predates it.
+    fn background(&self) -> Vec<BgSession> {
+        Vec::new()
+    }
     fn version_of_pid(&self, pid: i32) -> Option<String>;
     fn cwd_of(&self, pid: i32) -> Option<String>;
     fn argv_of(&self, pid: i32) -> Vec<String>;
@@ -386,6 +403,25 @@ pub struct Elsewhere {
     /// The transcript that session writes, for the settled check, or `None`
     /// where it is not where Claude Code puts it.
     pub transcript: Option<String>,
+}
+
+/// A background session as Claude Code's own files describe it, for the ones
+/// no pane shows: there is no screen to read, so this is all there is.
+#[derive(Clone)]
+pub struct BgSession {
+    /// The id `claude respawn` takes.
+    pub id: String,
+    /// The worker running it.
+    pub pid: i32,
+    /// The version that worker runs.
+    pub version: Option<String>,
+    pub name: String,
+    /// What the session says it is doing.
+    pub state: Option<state::State>,
+    pub transcript: Option<String>,
+    /// What the job's own record says it left going, or `None` where that
+    /// record says nothing.
+    pub in_flight: Option<taimux_core::status::InFlight>,
 }
 
 /// An id that can be typed into a shell as it stands. A job id is eight hex
@@ -428,6 +464,7 @@ pub fn plan(
         newver: newver.to_string(),
         launcher: launcher.to_string(),
         go: Vec::new(),
+        go_bg: Vec::new(),
         skipped: Vec::new(),
         unresolved: false,
     };
@@ -618,6 +655,36 @@ pub fn plan(
         });
     }
 
+    // Background sessions no pane shows, which only a whole plan looks for:
+    // `--pane` names panes. Nothing to type into and no screen to read, so
+    // `claude respawn` is the whole of the restart, and what stands in for the
+    // screen is what Claude Code keeps itself: the session's own status, its
+    // transcript, and the job's record of work it left running and of replies
+    // saved for its next start. A worker some pane shows was dealt with above.
+    if o.only_panes.is_empty() {
+        for b in e.background() {
+            if matched.contains(&b.pid) {
+                continue;
+            }
+            matched.push(b.pid);
+            let ver = b.version.clone().unwrap_or_else(|| "?".into());
+            if ver == newver {
+                continue;
+            }
+            match plan_bg(&b, o, e) {
+                Ok(st) => p.go_bg.push(PlannedBg {
+                    id: b.id.clone(),
+                    pid: b.pid,
+                    name: b.name.clone(),
+                    via: format!("{} -> {}, no pane, {}", ver, newver, st.as_str()),
+                }),
+                Err(why) => p
+                    .skipped
+                    .push(format!("{} background  {}, {}", b.id, ver, why)),
+            }
+        }
+    }
+
     // Stale claude processes that are not a pane's foreground job. Reported,
     // never touched: a restart types into a PANE, and these have none, so the
     // only useful thing to do about a stale one is name it. The naming costs a
@@ -641,14 +708,72 @@ pub fn plan(
     p
 }
 
+/// Whether a background session no pane shows can be respawned, with the
+/// state it is in when it can.
+///
+/// The guards a pane gets, from what there is to read in place of a screen. A
+/// session waiting on an answer is refused whatever `--include-busy` says, as a
+/// dialog on screen is, and so is one holding a reply saved for its next start:
+/// a respawn sends that reply, which starts a turn nobody asked for now. A
+/// record that says nothing of work in flight is not taken to mean none.
+fn plan_bg(b: &BgSession, o: &Opts, e: &dyn Env) -> Result<state::State, String> {
+    if !typable_id(&b.id) {
+        return Err(format!("an id not safe to pass on: {:?}", b.id));
+    }
+    let st = match b.state {
+        Some(st @ state::State::Idle) => st,
+        Some(state::State::Input) => {
+            return Err(format!(
+                "waiting for an answer: claude attach {} to give it",
+                b.id
+            ))
+        }
+        Some(st @ state::State::Run) if o.include_busy => st,
+        Some(st) => {
+            return Err(format!(
+                "{}: rerun when idle, or --include-busy",
+                st.as_str()
+            ))
+        }
+        None => return Err("says nothing of what it is doing".into()),
+    };
+    match b.in_flight {
+        Some(f) if f.queued > 0 => {
+            return Err(format!(
+                "a reply is saved for its next start, which a respawn would send: claude attach {} to see it",
+                b.id
+            ))
+        }
+        _ if o.include_busy => {}
+        Some(f) if f.tasks > 0 => {
+            return Err(
+                "work still in flight: rerun once it reports back, or --include-busy".into(),
+            )
+        }
+        Some(_) => {}
+        None => {
+            return Err(
+                "its job record says nothing of work in flight: --include-busy to respawn it anyway"
+                    .into(),
+            )
+        }
+    }
+    if !o.include_busy {
+        if let Some(text) = b.transcript.as_deref().and_then(|t| e.read_transcript(t)) {
+            transcript_is_settled(&text, e.now()).map_err(|why| format!("not settled: {}", why))?;
+        }
+    }
+    Ok(st)
+}
+
 /// The plan, as the reader sees it. Byte-for-byte what bash printed, because the
 /// only way to know a port of this is right is to compare it.
 pub fn render(p: &Plan) -> String {
     let mut s = format!("claude: {} installed at {}\n\n", p.newver, p.launcher);
-    if p.go.is_empty() {
+    if p.go.is_empty() && p.go_bg.is_empty() {
         s.push_str("nothing to restart.\n");
     } else {
-        s.push_str(&format!("to restart ({}):\n", p.go.len()));
+        s.push_str(&format!("to restart ({}):\n", p.go.len() + p.go_bg.len()));
         for g in &p.go {
             s.push_str(&format!("  {:<5} {:<14} {}\n", g.pane, g.target, g.title));
             s.push_str(&format!("        {}\n", g.via));
@@ -658,6 +783,11 @@ pub fn render(p: &Plan) -> String {
                 }
                 None => s.push_str(&format!("        {}\n", g.cmd)),
             }
+        }
+        for b in &p.go_bg {
+            s.push_str(&format!("  {:<5} {:<14} {}\n", b.id, "background", b.name));
+            s.push_str(&format!("        {}\n", b.via));
+            s.push_str(&format!("        claude respawn {}\n", b.id));
         }
     }
     if !p.skipped.is_empty() {
@@ -832,6 +962,27 @@ impl Env for Live {
             version: version_of_pid(o.pid, &self.versions_dir),
             transcript: o.transcript().map(|t| t.display().to_string()),
         })
+    }
+    fn background(&self) -> Vec<BgSession> {
+        taimux_core::status::background()
+            .into_iter()
+            .map(|o| {
+                let id = if o.job.is_empty() {
+                    o.session_id.get(..8).unwrap_or(&o.session_id).to_string()
+                } else {
+                    o.job.clone()
+                };
+                BgSession {
+                    version: version_of_pid(o.pid, &self.versions_dir),
+                    state: o.state(),
+                    transcript: o.transcript().map(|t| t.display().to_string()),
+                    in_flight: taimux_core::status::in_flight(&id),
+                    pid: o.pid,
+                    name: o.name,
+                    id,
+                }
+            })
+            .collect()
     }
     fn version_of_pid(&self, pid: i32) -> Option<String> {
         version_of_pid(pid, &self.versions_dir)
@@ -1360,6 +1511,8 @@ mod plan_tests {
         /// pid -> the background session it shows: its id, its worker's
         /// version, and the transcript it writes
         away: HashMap<i32, (String, String, Option<String>)>,
+        /// every background session running, as the files list them
+        bgs: Vec<BgSession>,
         transcript: String,
         now: i64,
     }
@@ -1391,6 +1544,9 @@ mod plan_tests {
                 version: Some(ver.clone()),
                 transcript: transcript.clone(),
             })
+        }
+        fn background(&self) -> Vec<BgSession> {
+            self.bgs.clone()
         }
         fn version_of_pid(&self, pid: i32) -> Option<String> {
             self.vers.get(&pid).cloned()
@@ -1435,6 +1591,7 @@ mod plan_tests {
             modes: HashMap::new(),
             own: HashMap::new(),
             away: HashMap::new(),
+            bgs: Vec::new(),
             transcript: r#"{"type":"user","timestamp":"2020-01-01T00:00:00Z"}"#.to_string(),
             now: 1788312225,
         }
@@ -1759,6 +1916,132 @@ mod plan_tests {
         assert!(!typable_id(""));
         assert!(!typable_id("a b"));
         assert!(!typable_id("$(x)"));
+    }
+
+    /// An idle background session behind the installed version, no pane
+    /// showing it, its record clean.
+    fn bg_session() -> BgSession {
+        BgSession {
+            id: "f3836aef".into(),
+            pid: 500,
+            version: Some("2.1.100".into()),
+            name: "jumpmux: stage".into(),
+            state: Some(state::State::Idle),
+            transcript: Some("/t/bg.jsonl".into()),
+            in_flight: Some(taimux_core::status::InFlight {
+                tasks: 0,
+                queued: 0,
+            }),
+        }
+    }
+
+    /// One no pane shows has nothing to type into, so a respawn is all of it,
+    /// and only a whole plan looks for one: `--pane` names panes.
+    #[test]
+    fn a_background_session_no_pane_shows_is_respawned() {
+        let mut e = fake();
+        let mut current = bg_session();
+        current.id = "aaaaaaaa".into();
+        current.pid = 501;
+        current.version = Some("2.1.258".into());
+        e.bgs = vec![bg_session(), current];
+        let p = plan_of(&e, &opts());
+        assert_eq!(p.go.len(), 1, "the stale pane, as before");
+        assert_eq!(p.go_bg.len(), 1, "{:?}", p.skipped);
+        assert_eq!((p.go_bg[0].id.as_str(), p.go_bg[0].pid), ("f3836aef", 500));
+        assert_eq!(p.go_bg[0].via, "2.1.100 -> 2.1.258, no pane, idle");
+        let out = render(&p);
+        assert!(out.contains("to restart (2):\n"), "{out}");
+        assert!(
+            out.ends_with(
+                "\x20 f3836aef background     jumpmux: stage\n\
+                 \x20       2.1.100 -> 2.1.258, no pane, idle\n\
+                 \x20       claude respawn f3836aef\n"
+            ),
+            "{out}"
+        );
+
+        let mut o = opts();
+        o.only_panes = vec!["%1".into()];
+        assert!(plan_of(&e, &o).go_bg.is_empty());
+    }
+
+    /// A worker some pane shows is that pane's to put back, attach and all.
+    #[test]
+    fn a_background_session_a_pane_shows_is_left_to_the_pane() {
+        let mut e = fake();
+        e.away
+            .insert(11, ("f3836aef".into(), "2.1.100".into(), None));
+        let mut b = bg_session();
+        b.pid = 1011; // the Fake's worker for pid 11
+        e.bgs = vec![b];
+        let p = plan_of(&e, &opts());
+        assert!(p.go_bg.is_empty(), "planned twice");
+        assert_eq!(p.go[0].respawn.as_deref(), Some("f3836aef"));
+    }
+
+    /// The guards a pane gets, read off what there is in place of a screen.
+    #[test]
+    fn a_background_session_no_pane_shows_waits_like_any_pane() {
+        let mut busy = opts();
+        busy.include_busy = true;
+        let with = |f: &dyn Fn(&mut BgSession)| {
+            let mut e = fake();
+            let mut b = bg_session();
+            f(&mut b);
+            e.bgs = vec![b];
+            e
+        };
+        let refused = |e: &Fake, o: &Opts, why: &str| {
+            let p = plan_of(e, o);
+            assert!(p.go_bg.is_empty(), "planned despite {why}");
+            assert!(
+                p.skipped
+                    .iter()
+                    .any(|s| s.starts_with("f3836aef background  2.1.100, ") && s.contains(why)),
+                "{why}: {:?}",
+                p.skipped
+            );
+        };
+
+        // waiting on an answer, whatever --include-busy says
+        let e = with(&|b| b.state = Some(state::State::Input));
+        refused(&e, &busy, "waiting for an answer: claude attach f3836aef");
+        // a turn in flight
+        let e = with(&|b| b.state = Some(state::State::Run));
+        refused(&e, &opts(), "run: rerun when idle, or --include-busy");
+        assert_eq!(plan_of(&e, &busy).go_bg.len(), 1);
+        // saying nothing at all
+        let e = with(&|b| b.state = None);
+        refused(&e, &busy, "says nothing of what it is doing");
+        // a reply saved for its next start, which the respawn would send
+        let e = with(&|b| {
+            b.in_flight = Some(taimux_core::status::InFlight {
+                tasks: 0,
+                queued: 1,
+            })
+        });
+        refused(&e, &busy, "a reply is saved for its next start");
+        // a shell its last turn left running
+        let e = with(&|b| {
+            b.in_flight = Some(taimux_core::status::InFlight {
+                tasks: 1,
+                queued: 0,
+            })
+        });
+        refused(&e, &opts(), "work still in flight");
+        assert_eq!(plan_of(&e, &busy).go_bg.len(), 1);
+        // a record that says nothing of it is not taken to mean none
+        let e = with(&|b| b.in_flight = None);
+        refused(&e, &opts(), "says nothing of work in flight");
+        assert_eq!(plan_of(&e, &busy).go_bg.len(), 1);
+        // its transcript written to a moment ago
+        let mut e = with(&|_| {});
+        e.transcript = r#"{"type":"user","timestamp":"2026-09-02T01:23:40Z"}"#.into();
+        refused(&e, &opts(), "not settled");
+        // an id that is not one
+        let e = with(&|b| b.id = "f38; x".into());
+        assert!(plan_of(&e, &busy).go_bg.is_empty());
     }
 
     /// The plan says both halves, since the respawn is the half that never

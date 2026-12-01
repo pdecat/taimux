@@ -663,7 +663,7 @@ Inside the picker:
 | `Ctrl-/`       | toggle the preview              |
 | `Ctrl-x`       | restart the highlighted claude session onto the installed version |
 | `Ctrl-o`       | [carry this conversation into a different agent](#carrying-a-conversation-into-another-agent) |
-| `F8`           | restart every [outdated](#sessions-running-outdated-code) claude session, after showing the plan and asking |
+| `F8`           | restart every [outdated](#sessions-running-outdated-code) claude session, after showing the plan and asking, [background sessions no pane shows](#restarting-a-background-session) included |
 | `Ctrl-w`       | delete the last word of the query (`Alt-Backspace` too) |
 | `Ctrl-h`       | delete a character, as `Backspace` does |
 | `Ctrl-u`       | clear the query                 |
@@ -1599,6 +1599,36 @@ restart reports the worker's version rather than the client's, and calls a
 worker still behind the installed release a failure: the supervisor has not
 taken the update yet.
 
+A background session **no pane shows** is respawned too, by a whole plan
+(`F8`, or `taimux restart` without `--pane`), and then the respawn is all there
+is: no client to take off, nothing to retype.
+
+```
+  f3836aef background     jumpmux: migration-stage-completion
+        2.1.258 -> 2.1.333, no pane, idle
+        claude respawn f3836aef
+```
+
+They are found in Claude Code's own session files (`kind: bg`), not in `/proc`:
+a worker runs as `claude bg-spare` with its **version** for a process name, so
+the scan for stale `claude` processes below never saw one. With no screen to
+read, the guards read what Claude Code keeps instead:
+
+- the session's own **status**: idle, or busy with `--include-busy`. One
+  **waiting** on an answer is refused either way, as a dialog on screen is.
+- the job's record, `~/.claude/jobs/<id>/state.json`, whose `inFlight` counts
+  the **work its last turn left running** (`kinds: ["local_bash"]`), refused
+  without `--include-busy`, and the **replies saved for its next start**,
+  refused either way: a respawn sends them, which starts a turn nobody asked
+  for now. A record with no `inFlight` is not taken to mean nothing is in
+  flight.
+- its **transcript**, settled as a pane's is.
+
+The supervisor's own sweep of stale workers leaves these alone more often than
+not: its log reads `respawned 0/7 stale workers, 7 refused` after every
+takeover on the machine this was written on, where six of seven running workers
+were behind.
+
 ### A pane too short to read
 
 Every one of those readings is of a *screen*, and a pane can be too small to have
@@ -1631,9 +1661,10 @@ unread.
 Also `--update` (run `claude update` first), `--pane %id` (repeatable) and
 `--transcript PATH` for a pane you have identified yourself.
 
-Stale claude processes that are **not** a pane's foreground job (background
-agents, Zed ACP, the daemon's pty hosts) are reported and never touched: they
-have no tty and no pane to send keys to.
+Other stale claude processes that are **not** a pane's foreground job (Zed
+ACP, the daemon's pty hosts) are reported and never touched: they have no tty
+and no pane to send keys to. A [background session](#restarting-a-background-session)
+is the exception, since Claude Code itself can restart one.
 
 ### `taimux resurrect`
 
