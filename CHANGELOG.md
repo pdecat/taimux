@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.25.0](https://github.com/pdecat/taimux/compare/v0.24.0...v0.25.0) (2026-12-01)
+
+
+### Features
+
+* ctrl-x restarts a session running in the background ([9b24594](https://github.com/pdecat/taimux/commit/9b245943e7a1f94cb2166a6745da8282a2879c3a))
+* F8 respawns background sessions no pane shows ([b018989](https://github.com/pdecat/taimux/commit/b0189890fed59f05e4407579ee4ff7f16c47aa48))
+
 ## [0.24.0](https://github.com/pdecat/taimux/compare/v0.23.1...v0.24.0) (2026-11-09)
 
 
