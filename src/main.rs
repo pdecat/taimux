@@ -288,6 +288,10 @@ fn restart_main(o: &taimux_cli::restart::Opts, go: bool, ask: bool) -> i32 {
     }
     println!();
     let (mut ok, mut bad) = (0, 0);
+    // Background sessions already respawned by this run, and whether that
+    // worked: two panes showing one session both get attached again, but the
+    // session is respawned once.
+    let mut respawned: HashMap<String, bool> = HashMap::new();
     for g in &plan.go {
         print!("restarting {} ({}) ... ", g.pane, g.target);
         let _ = std::io::stdout().flush();
@@ -295,10 +299,39 @@ fn restart_main(o: &taimux_cli::restart::Opts, go: bool, ask: bool) -> i32 {
         // shows the pane at the row it has now rather than dropping it while it
         // runs a shell. See `restarting`.
         let _held = taimux_core::restarting::Held::begin(&g.pane);
-        if !taimux_cli::restart::restart_pane(&g.pane, g.pid, &g.cmd) {
-            println!("did not exit, left alone");
-            bad += 1;
-            continue;
+        match &g.respawn {
+            None => {
+                if !taimux_cli::restart::restart_pane(&g.pane, g.pid, &g.cmd) {
+                    println!("did not exit, left alone");
+                    bad += 1;
+                    continue;
+                }
+            }
+            Some(job) => {
+                // Respawned first and the pane touched after, so a refusal
+                // leaves the pane exactly as it was, still showing the session.
+                let done = match respawned.get(job) {
+                    Some(done) => *done,
+                    None => {
+                        let r = taimux_cli::restart::respawn(&plan.launcher, job);
+                        if let Err(why) = &r {
+                            print!("claude respawn {} refused: {}, ", job, why);
+                        }
+                        respawned.insert(job.clone(), r.is_ok());
+                        r.is_ok()
+                    }
+                };
+                if !done {
+                    println!("left alone");
+                    bad += 1;
+                    continue;
+                }
+                if !taimux_cli::restart::reattach(&g.pane, g.pid, &g.cmd) {
+                    println!("respawned, but its client did not exit: attach it by hand");
+                    bad += 1;
+                    continue;
+                }
+            }
         }
         // Wait for the replacement to come up, and say which version it is: the
         // whole point of the exercise is that it is the installed one.
@@ -321,6 +354,50 @@ fn restart_main(o: &taimux_cli::restart::Opts, go: bool, ask: bool) -> i32 {
             }
         }
         match newpid {
+            Some(pid) if g.respawn.is_some() => {
+                // What came up in the pane is only the client, on whatever the
+                // launcher points at. The version that was the point is the
+                // worker's, which is the supervisor's own and can still be
+                // behind the installed one, so it is the one reported.
+                let mut worker = None;
+                for _ in 0..10 {
+                    worker = taimux_core::status::of(pid, &|| {
+                        taimux_core::tmux::capture(&g.pane).unwrap_or_default()
+                    })
+                    .filter(|o| o.via.elsewhere() && o.pid > 0)
+                    .map(|o| o.pid);
+                    if worker.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                let wver = worker.and_then(|w| {
+                    taimux_cli::restart::version_of_pid(w, &taimux_cli::restart::versions_dir())
+                });
+                match (worker, wver) {
+                    (Some(w), Some(v)) if v == plan.newver => {
+                        println!(
+                            "respawned on {} (worker pid {}), attached (pid {})",
+                            v, w, pid
+                        );
+                        ok += 1;
+                    }
+                    (Some(w), Some(v)) => {
+                        println!(
+                            "respawned on {} (worker pid {}), still not {}: the background service has not taken the update yet",
+                            v, w, plan.newver
+                        );
+                        bad += 1;
+                    }
+                    _ => {
+                        println!(
+                            "attached (pid {}), but its worker could not be found, check the pane",
+                            pid
+                        );
+                        bad += 1;
+                    }
+                }
+            }
             Some(pid) => {
                 println!(
                     "up on {} (pid {})",

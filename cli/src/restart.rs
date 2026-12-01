@@ -18,6 +18,13 @@
 //! 6. **No unsent draft, and a settled transcript**, unless `--include-busy`.
 //! 7. **No transcript claimed twice.** Resuming one conversation into two panes
 //!    is the same mistake on a restart as on a restore.
+//!
+//! A pane showing a **background session** goes through the same guards, read
+//! off the session it shows, with its worker's version standing in for the
+//! pane's and its job id for the conversation, and is put back differently:
+//! see `respawn` and `reattach`. Retyping such a pane would resume the
+//! transcript it started on, branching a conversation that carries on in the
+//! worker.
 
 use std::collections::HashMap;
 
@@ -299,10 +306,17 @@ pub fn version_of_pid(pid: i32, versions_dir: &str) -> Option<String> {
 pub struct Planned {
     pub pane: String,
     pub target: String,
+    /// The pane's own process: the session itself, or for a background session
+    /// only agent view's client of it.
     pub pid: i32,
+    /// What gets typed into the pane once that process has gone.
     pub cmd: String,
     pub title: String,
     pub via: String,
+    /// The background session to respawn before `cmd` attaches the pane to it
+    /// again, for a pane that only shows one. Two panes showing the same one
+    /// both carry it, and it is respawned once.
+    pub respawn: Option<String>,
 }
 
 pub struct Plan {
@@ -369,8 +383,31 @@ pub struct Elsewhere {
     pub pid: i32,
     /// The version that process runs, which is the one the row shows.
     pub version: Option<String>,
-    /// Whether it is the pane's own conversation, moved there.
-    pub moved: bool,
+    /// The transcript that session writes, for the settled check, or `None`
+    /// where it is not where Claude Code puts it.
+    pub transcript: Option<String>,
+}
+
+/// An id that can be typed into a shell as it stands. A job id is eight hex
+/// digits and a session id a UUID, both read out of Claude Code's own files, so
+/// anything else means those files say something this does not understand.
+fn typable_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// What a pane shows, and the transcript behind it, judged quiet enough to put
+/// back: a dialog refuses even with `--include-busy`, an unsent draft and a
+/// transcript still being written to only without it.
+fn settled(screen: &str, transcript: Option<&str>, o: &Opts, e: &dyn Env) -> Result<(), String> {
+    screen_has_no_dialog(screen)?;
+    if o.include_busy {
+        return Ok(());
+    }
+    screen_has_no_draft(screen)?;
+    match transcript.and_then(|t| e.read_transcript(t)) {
+        Some(text) => transcript_is_settled(&text, e.now()),
+        None => Ok(()),
+    }
 }
 
 /// Decide what to restart, and say why for everything else.
@@ -423,27 +460,19 @@ pub fn plan(
         // version that counts is its worker's, as the row shows it. Retyping the
         // pane cannot reach that worker: it would resume the transcript the pane
         // started on, branching a conversation that carries on elsewhere. The
-        // supervisor does restart a worker that has fallen behind, but only one
-        // with nothing attached (`respawnIfIdleStale`, 2.1.299).
-        if let Some(away) = e.elsewhere(id, pid) {
-            matched.push(away.pid);
-            let aver = away.version.as_deref().unwrap_or("?");
-            if aver == newver {
-                continue;
-            }
-            p.skipped.push(if away.moved {
-                format!(
-                    "{} {}  {}, its conversation moved to background session {}: claude attach {}",
-                    id, tgt, aver, away.id, away.id
-                )
-            } else {
-                format!(
-                    "{} {}  {}, attached to background session {}, which agent view only restarts with nothing attached",
-                    id, tgt, aver, away.id
-                )
-            });
-            continue;
+        // supervisor restarts a worker that has fallen behind only when nothing
+        // is attached to it (`respawnIfIdleStale`, 2.1.299), so this asks it to,
+        // with `claude respawn`, and attaches the pane again afterwards. Every
+        // guard below applies as it does to any pane: the screen is the
+        // session's own, and so is the state `own_state` reads.
+        let away = e.elsewhere(id, pid);
+        if let Some(a) = &away {
+            matched.push(a.pid);
         }
+        let ver = match &away {
+            Some(a) => a.version.clone().unwrap_or_else(|| "?".into()),
+            None => ver,
+        };
 
         if ver == newver {
             continue; // nothing to gain from interrupting it
@@ -495,6 +524,47 @@ pub fn plan(
             continue;
         }
 
+        // A background session needs no ladder: its job id is what `claude
+        // attach` and `claude respawn` both take, and the worker resumes its own
+        // conversation.
+        if let Some(a) = &away {
+            if o.force_transcript.is_some() {
+                p.skipped.push(format!(
+                    "{} {}  {}, shows background session {}: --transcript does not apply, its worker is respawned instead",
+                    id, tgt, ver, a.id
+                ));
+                continue;
+            }
+            if !typable_id(&a.id) {
+                p.skipped.push(format!(
+                    "{} {}  {}, shows background session {:?}, an id not safe to type",
+                    id, tgt, ver, a.id
+                ));
+                continue;
+            }
+            if let Err(why) = settled(&screen, a.transcript.as_deref(), o, e) {
+                p.skipped
+                    .push(format!("{} {}  {}, not settled: {}", id, tgt, ver, why));
+                continue;
+            }
+            p.go.push(Planned {
+                pane: id.to_string(),
+                target: tgt.to_string(),
+                pid,
+                cmd: format!("command claude attach {}", a.id),
+                title: title.to_string(),
+                via: format!(
+                    "{} -> {}, background session {}, {}",
+                    ver,
+                    newver,
+                    a.id,
+                    st.as_str()
+                ),
+                respawn: Some(a.id.clone()),
+            });
+            continue;
+        }
+
         let ccwd = e.cwd_of(pid).unwrap_or_else(|| cwd.to_string());
         let (transcript, via) = match &o.force_transcript {
             Some(t) => (t.clone(), "--transcript, given".to_string()),
@@ -513,22 +583,10 @@ pub fn plan(
             },
         };
 
-        if let Err(why) = screen_has_no_dialog(&screen) {
+        if let Err(why) = settled(&screen, Some(&transcript), o, e) {
             p.skipped
                 .push(format!("{} {}  {}, not settled: {}", id, tgt, ver, why));
             continue;
-        }
-        if !o.include_busy {
-            let settled =
-                screen_has_no_draft(&screen).and_then(|()| match e.read_transcript(&transcript) {
-                    Some(text) => transcript_is_settled(&text, e.now()),
-                    None => Ok(()),
-                });
-            if let Err(why) = settled {
-                p.skipped
-                    .push(format!("{} {}  {}, not settled: {}", id, tgt, ver, why));
-                continue;
-            }
         }
 
         if let Some(first) = claimed.get(&transcript) {
@@ -556,6 +614,7 @@ pub fn plan(
             cmd,
             title: title.to_string(),
             via: format!("{} -> {}, {}, {}", ver, newver, via, st.as_str()),
+            respawn: None,
         });
     }
 
@@ -593,7 +652,12 @@ pub fn render(p: &Plan) -> String {
         for g in &p.go {
             s.push_str(&format!("  {:<5} {:<14} {}\n", g.pane, g.target, g.title));
             s.push_str(&format!("        {}\n", g.via));
-            s.push_str(&format!("        {}\n", g.cmd));
+            match &g.respawn {
+                Some(job) => {
+                    s.push_str(&format!("        claude respawn {}, then {}\n", job, g.cmd))
+                }
+                None => s.push_str(&format!("        {}\n", g.cmd)),
+            }
         }
     }
     if !p.skipped.is_empty() {
@@ -645,6 +709,81 @@ pub fn restart_pane(pane: &str, pid: i32, cmd: &str) -> bool {
     tmux::run(&["send-keys", "-t", pane, cmd, "Enter"])
 }
 
+/// Ask agent view's supervisor to put a background session on the version it
+/// runs now, by the route Claude Code documents.
+///
+/// `claude respawn <id>` (2.1.333) stops the worker and resumes the same
+/// conversation, under the same id and in the same permission mode, in a new
+/// one, in about half a second. Measured with a client attached, which the
+/// supervisor's own sweep of stale workers refuses. The new worker runs the
+/// supervisor's version, which is the installed one once the supervisor has
+/// taken an update. Run by path rather than by name, so no alias or function in
+/// anybody's shell gets between `claude` and its subcommand.
+pub fn respawn(launcher: &str, job: &str) -> Result<(), String> {
+    let o = std::process::Command::new(launcher)
+        .args(["respawn", job])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("could not run {}: {}", launcher, e))?;
+    if o.status.success() {
+        return Ok(());
+    }
+    let said = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&o.stderr),
+        String::from_utf8_lossy(&o.stdout)
+    );
+    Err(said
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("claude respawn {}: {}", job, o.status)))
+}
+
+/// Take a pane's client off the background session just respawned, and attach
+/// the pane to it again.
+///
+/// A `claude attach` client exits by itself when its session restarts
+/// ("Session <id> has exited"). Agent view's client, which is what a pane whose
+/// conversation was moved into the background runs, goes back to its list
+/// ("That session was stopped") and stays. That one is ended with SIGTERM
+/// rather than with keys: a key reaches whichever session the client shows, and
+/// a client showing some other session would hand two Ctrl-Cs to THAT one's
+/// worker. A signal reaches the client alone, which holds no conversation of
+/// its own. Measured on 2.1.333: gone in about 600ms.
+pub fn reattach(pane: &str, client: i32, cmd: &str) -> bool {
+    use std::thread::sleep;
+    use std::time::Duration;
+
+    let gone = |polls: u32| {
+        for _ in 0..polls {
+            if !alive(client) {
+                return true;
+            }
+            sleep(Duration::from_millis(200));
+        }
+        !alive(client)
+    };
+    // Only a process still running a claude binary is signalled: a pid that has
+    // gone and been handed out again is somebody else's.
+    if !gone(10) && version_of_pid(client, &versions_dir()).is_some() {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &client.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    if !gone(25) {
+        return false;
+    }
+    sleep(Duration::from_millis(300));
+    tmux::run(&["send-keys", "-t", pane, "C-c"]);
+    sleep(Duration::from_millis(200));
+    tmux::run(&["send-keys", "-t", pane, cmd, "Enter"])
+}
+
 /// Is a pid still there? `/proc` rather than `kill -0`, since nothing is being
 /// signalled and a directory read cannot be mistaken for one.
 fn alive(pid: i32) -> bool {
@@ -691,7 +830,7 @@ impl Env for Live {
             id: id.to_string(),
             pid: o.pid,
             version: version_of_pid(o.pid, &self.versions_dir),
-            moved: o.via == taimux_core::status::Via::MovedTo,
+            transcript: o.transcript().map(|t| t.display().to_string()),
         })
     }
     fn version_of_pid(&self, pid: i32) -> Option<String> {
@@ -1219,8 +1358,8 @@ mod plan_tests {
         /// pid -> what the session says it is doing, for the ones that say
         own: HashMap<i32, state::State>,
         /// pid -> the background session it shows: its id, its worker's
-        /// version, and whether the pane's own conversation moved there
-        away: HashMap<i32, (String, String, bool)>,
+        /// version, and the transcript it writes
+        away: HashMap<i32, (String, String, Option<String>)>,
         transcript: String,
         now: i64,
     }
@@ -1246,11 +1385,11 @@ mod plan_tests {
             self.own.get(&pid).copied()
         }
         fn elsewhere(&self, _pane: &str, pid: i32) -> Option<Elsewhere> {
-            self.away.get(&pid).map(|(id, ver, moved)| Elsewhere {
+            self.away.get(&pid).map(|(id, ver, transcript)| Elsewhere {
                 id: id.clone(),
                 pid: 1000 + pid,
                 version: Some(ver.clone()),
-                moved: *moved,
+                transcript: transcript.clone(),
             })
         }
         fn version_of_pid(&self, pid: i32) -> Option<String> {
@@ -1429,24 +1568,30 @@ mod plan_tests {
         assert_eq!(plan_of(&e, &opts()).go.len(), 1);
     }
 
-    /// A pane left behind by a backgrounding is idle, and restarting it would
-    /// resume the conversation it started on as a second branch, beside the
-    /// one agent view goes on running.
+    /// A pane showing a background session is put back by respawning the
+    /// session's worker and attaching the pane to it again. Retyping it would
+    /// resume the conversation the pane started on as a second branch, beside
+    /// the one agent view goes on running, so the ladder is never asked: the
+    /// job id is all either command takes.
     #[test]
-    fn a_pane_whose_conversation_moved_to_the_background_is_left_alone() {
+    fn a_pane_showing_a_background_session_is_respawned_and_attached_again() {
         let mut e = fake();
         e.own.insert(11, state::State::Idle);
         e.away
-            .insert(11, ("2447b564".into(), "2.1.100".into(), true));
-        let mut o = opts();
-        o.include_busy = true; // not a busy-ness question at all
-        let p = plan_of(&e, &o);
-        assert!(p.go.is_empty());
-        assert!(
-            p.skipped[0].contains("moved to background session 2447b564: claude attach 2447b564"),
-            "{:?}",
-            p.skipped
+            .insert(11, ("2447b564".into(), "2.1.100".into(), None));
+        e.resolved.insert("%1".into(), Err("never asked".into()));
+        let p = plan_of(&e, &opts());
+        assert_eq!(p.go.len(), 1, "{:?}", p.skipped);
+        let g = &p.go[0];
+        assert_eq!(g.pane, "%1");
+        assert_eq!(g.pid, 11, "the pane's own process, the client");
+        assert_eq!(g.respawn.as_deref(), Some("2447b564"));
+        assert_eq!(g.cmd, "command claude attach 2447b564");
+        assert_eq!(
+            g.via,
+            "2.1.100 -> 2.1.258, background session 2447b564, idle"
         );
+        assert!(!p.unresolved);
     }
 
     /// The version that counts on a pane attached to a background session is
@@ -1456,27 +1601,180 @@ mod plan_tests {
     fn an_attached_pane_is_judged_by_its_workers_version() {
         let mut e = fake();
         e.away
-            .insert(22, ("880ae832".into(), "2.1.250".into(), false));
+            .insert(22, ("880ae832".into(), "2.1.250".into(), None));
         let p = plan_of(&e, &opts());
-        assert_eq!(p.go.len(), 1, "{:?}", p.skipped);
-        assert_eq!(p.go[0].pane, "%1");
-        assert!(
-            p.skipped.iter().any(
-                |s| s.starts_with("%2 w:2.1  2.1.250, attached to background session 880ae832")
-            ),
-            "{:?}",
-            p.skipped
+        assert_eq!(p.go.len(), 2, "{:?}", p.skipped);
+        assert_eq!(
+            (p.go[0].pane.as_str(), p.go[0].respawn.as_deref()),
+            ("%1", None)
         );
+        assert_eq!(
+            (p.go[1].pane.as_str(), p.go[1].respawn.as_deref()),
+            ("%2", Some("880ae832"))
+        );
+        assert!(p.go[1].via.starts_with("2.1.250 -> 2.1.258, "));
 
         let mut e = fake();
         e.away
-            .insert(11, ("880ae832".into(), "2.1.258".into(), false));
+            .insert(11, ("880ae832".into(), "2.1.258".into(), None));
         let p = plan_of(&e, &opts());
         assert!(p.go.is_empty());
         assert!(
             p.skipped.iter().all(|s| !s.starts_with("%1")),
             "{:?}",
             p.skipped
+        );
+    }
+
+    /// A respawn ends the worker, so it waits on everything a retype waits on,
+    /// read off the session the pane shows: what it says it is doing, the
+    /// screen, and its own transcript.
+    #[test]
+    fn a_background_session_waits_like_any_pane() {
+        let bg = |e: &mut Fake| {
+            e.away.insert(
+                11,
+                (
+                    "2447b564".into(),
+                    "2.1.100".into(),
+                    Some("/t/bg.jsonl".into()),
+                ),
+            );
+        };
+        let mut busy = opts();
+        busy.include_busy = true;
+
+        // a turn in flight in the worker
+        let mut e = fake();
+        bg(&mut e);
+        e.own.insert(11, state::State::Run);
+        let p = plan_of(&e, &opts());
+        assert!(p.go.is_empty());
+        assert!(
+            p.skipped[0].contains("2.1.100, run: rerun when idle, or --include-busy"),
+            "{:?}",
+            p.skipped
+        );
+        assert_eq!(plan_of(&e, &busy).go.len(), 1);
+
+        // a shell its last turn left running
+        let mut e = fake();
+        bg(&mut e);
+        e.screens.insert(
+            "%1".into(),
+            "✻ Cogitated for 3s · done 4:55 PM · 1 shell still running\n❯ \n".into(),
+        );
+        assert!(plan_of(&e, &opts()).skipped[0].contains("work still in flight"));
+
+        // a permission prompt, whatever --include-busy says
+        let mut e = fake();
+        bg(&mut e);
+        e.screens.insert(
+            "%1".into(),
+            "some output\n\nDo you want to proceed?\n".into(),
+        );
+        let p = plan_of(&e, &busy);
+        assert!(p.go.is_empty());
+        assert!(
+            p.skipped[0].contains("a dialog is waiting"),
+            "{:?}",
+            p.skipped
+        );
+
+        // a draft in its prompt box, which lives in the worker
+        let mut e = fake();
+        bg(&mut e);
+        e.screens
+            .insert("%1".into(), "stuff\n❯ half a thought\n".into());
+        assert!(plan_of(&e, &opts()).skipped[0].contains("unsent text in the prompt box"));
+
+        // its transcript written to a moment ago
+        let mut e = fake();
+        bg(&mut e);
+        e.transcript = r#"{"type":"user","timestamp":"2026-09-02T01:23:40Z"}"#.into();
+        assert!(plan_of(&e, &opts()).skipped[0].contains("not settled"));
+        // …and no transcript to read is no evidence either way
+        e.away
+            .insert(11, ("2447b564".into(), "2.1.100".into(), None));
+        assert_eq!(plan_of(&e, &opts()).go.len(), 1);
+
+        // and never the pane taimux runs in
+        let mut e = fake();
+        bg(&mut e);
+        let mut me = opts();
+        me.self_pane = "%1".into();
+        assert!(plan_of(&e, &me).skipped[0].contains("this pane"));
+    }
+
+    /// Two panes on one background session both go in the plan, carrying the
+    /// same session: the respawn takes both clients off it, so both are
+    /// attached again, and `restart` respawns it once.
+    #[test]
+    fn two_panes_on_one_background_session_are_both_attached_again() {
+        let mut e = fake();
+        e.vers.insert(22, "2.1.100".into());
+        e.away
+            .insert(11, ("2447b564".into(), "2.1.100".into(), None));
+        e.away
+            .insert(22, ("2447b564".into(), "2.1.100".into(), None));
+        let p = plan_of(&e, &opts());
+        assert_eq!(p.go.len(), 2, "{:?}", p.skipped);
+        assert!(p
+            .go
+            .iter()
+            .all(|g| g.respawn.as_deref() == Some("2447b564")));
+    }
+
+    /// `--transcript` names a conversation to resume in the pane, and the one
+    /// thing a respawn never does is resume anything in the pane.
+    #[test]
+    fn a_given_transcript_does_not_apply_to_a_background_session() {
+        let mut e = fake();
+        e.away
+            .insert(11, ("2447b564".into(), "2.1.100".into(), None));
+        let mut o = opts();
+        o.only_panes = vec!["%1".into()];
+        o.force_transcript = Some("/t/other.jsonl".into());
+        let p = plan_of(&e, &o);
+        assert!(p.go.is_empty());
+        assert!(
+            p.skipped[0].contains("--transcript does not apply"),
+            "{:?}",
+            p.skipped
+        );
+    }
+
+    /// The id is typed into the pane's shell, so it has to be one that a shell
+    /// reads as a single plain word.
+    #[test]
+    fn an_id_unsafe_to_type_is_refused() {
+        let mut e = fake();
+        e.away
+            .insert(11, ("2447b564; rm -rf ~".into(), "2.1.100".into(), None));
+        let p = plan_of(&e, &opts());
+        assert!(p.go.is_empty());
+        assert!(p.skipped[0].contains("not safe to type"), "{:?}", p.skipped);
+        assert!(typable_id("2447b564"));
+        assert!(typable_id("58b11e6b-39fd-484a-aa0f-44e86a8eb6d1"));
+        assert!(!typable_id(""));
+        assert!(!typable_id("a b"));
+        assert!(!typable_id("$(x)"));
+    }
+
+    /// The plan says both halves, since the respawn is the half that never
+    /// touches the pane and would otherwise go unmentioned.
+    #[test]
+    fn the_rendered_plan_names_the_respawn() {
+        let mut e = fake();
+        e.away
+            .insert(11, ("2447b564".into(), "2.1.100".into(), None));
+        assert_eq!(
+            render(&plan_of(&e, &opts())),
+            "claude: 2.1.258 installed at /l/claude\n\n\
+             to restart (1):\n\
+             \x20 %1    w:1.1          proj: the stale one\n\
+             \x20       2.1.100 -> 2.1.258, background session 2447b564, idle\n\
+             \x20       claude respawn 2447b564, then command claude attach 2447b564\n"
         );
     }
 

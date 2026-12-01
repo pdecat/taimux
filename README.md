@@ -73,6 +73,7 @@ ones. Same pane scan, same reading of what each session is doing. See
 - [Sessions on other hosts](#sessions-on-other-hosts)
 - [Putting a Claude Code session back](#putting-a-claude-code-session-back)
   - [`taimux restart`](#taimux-restart)
+  - [Restarting a background session](#restarting-a-background-session)
   - [A pane too short to read](#a-pane-too-short-to-read)
   - [`taimux resurrect`](#taimux-resurrect)
   - [`taimux print-cmds`](#taimux-print-cmds)
@@ -676,9 +677,11 @@ running code a self-update has already replaced. `Tab` gathers those rows into a
 [list of their own](#sessions-running-outdated-code), so they can be dealt with
 without hunting for the yellow. They inherit every refusal the
 command makes on its own, so a pane that is working, holding a permission dialog,
-already current, running another agent, attached to a background session, or
-whose conversation cannot be identified is left alone. A mistyped chord is a
-no-op, not a lost turn.
+already current, running another agent, or whose conversation cannot be
+identified is left alone. A mistyped chord is a no-op, not a lost turn. A pane
+showing a [background session](#in-claude-codes-own-words) is restarted too, by
+[respawning its worker](#restarting-a-background-session) rather than by retyping
+the pane.
 
 `Ctrl-x` restarts the highlighted row straight away when it can. When it **can't**,
 it says why and offers to force it, because a silently declined keypress is
@@ -1552,13 +1555,49 @@ as it stands. A session launched with `--dangerously-skip-permissions` keeps
 bypass on its `shift+tab` cycle through `--allow-dangerously-skip-permissions`,
 and starts in bypass again only if it is still in it.
 
+### Restarting a background session
+
 A pane showing a [background session](#in-claude-codes-own-words) is judged by
-the version of the worker running it, as its row is, and is **never** restarted,
-however far behind that worker is: retyping the pane would resume the transcript
-the pane started on, branching a conversation that carries on in the worker. The
-plan names the session instead. Agent view's supervisor does restart a worker
-that has fallen behind, but only one with nothing attached to it (2.1.299's
+the version of the worker running it, as its row is, and is **never retyped**:
+that would resume the transcript the pane started on, branching a conversation
+that carries on in the worker. Agent view's supervisor restarts a worker that
+has fallen behind on its own, but only one with nothing attached to it (2.1.299's
 `respawnIfIdleStale`), so it never happens while the pane stays attached.
+
+So the restart asks the supervisor for it, the way Claude Code documents:
+
+```
+  %115  main:1.7       homeassistant-config2: debug-zlinky-ota-failure
+        2.1.332 -> 2.1.333, background session 58b11e6b, idle
+        claude respawn 58b11e6b, then command claude attach 58b11e6b
+```
+
+`claude respawn` (2.1.333) stops the worker and resumes the same conversation,
+under the same id and in the permission mode it was in, in a new one, in about
+half a second, and it does so with a client attached. The pane's client is then
+taken off it and the pane attached again:
+
+- a **`claude attach <id>`** pane's client exits by itself when its session
+  restarts (`Session <id> has exited`),
+- a pane whose **conversation was moved** into the background runs agent view's
+  client, which goes back to its list (`That session was stopped`) and stays.
+  It is ended with **SIGTERM, never with keys**: a key reaches whichever session
+  the client shows, so a client showing some other session would hand that
+  session's worker two Ctrl-Cs. A signal reaches the client alone, which holds
+  no conversation of its own.
+
+The respawn comes first and the pane is touched only after it worked, so a
+refusal leaves the pane exactly as it was. Every other guard applies as it does
+to any pane, read off the session the pane shows: its own state, the screen
+(dialog, draft, work still in flight) and its own transcript. Two panes showing
+one session are both attached again, and the session respawned once. A pane
+outside the plan showing it is detached by the respawn all the same, and
+`claude attach <id>` puts it back.
+
+The new worker runs the **supervisor's** version, not the launcher's, so the
+restart reports the worker's version rather than the client's, and calls a
+worker still behind the installed release a failure: the supervisor has not
+taken the update yet.
 
 ### A pane too short to read
 
