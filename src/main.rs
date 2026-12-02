@@ -629,7 +629,7 @@ fn pick() -> i32 {
                 let mut c = HashMap::new();
                 taimux_core::panes::list_rows(&mut p, &mut c)
             });
-            taimux_cli::remote::all_panes(&local, &taimux_cli::remote::tmux_pane_ttys())
+            picker_rows(&local)
         }),
         restarting: std::sync::Arc::new(|| taimux_core::restarting::held().into_keys().collect()),
         ended: taimux_cli::tui::ended_source(),
@@ -760,6 +760,37 @@ fn sh_quote(s: &str) -> String {
 fn fields_asked() -> usize {
     let asked = |flag: &str| std::env::args().skip(2).any(|a| a == flag);
     taimux_core::panes::wire_fields(asked("--since"), asked("--background"))
+}
+
+/// `list` as asked: the agent rows alone, or with `--panes` every pane on this
+/// server, the ones running no agent in state `pane`, which only the every-pane
+/// list shows.
+///
+/// Opt-in for the same reason the ninth and tenth fields are: a picker that
+/// predates that list would show those rows in every other list, as sessions in
+/// a state it has never heard of. Only one that asks gets them.
+fn list_asked(rows: String) -> String {
+    let rows = if std::env::args().skip(2).any(|a| a == "--panes") {
+        taimux_core::panes::with_panes(&rows, &taimux_core::panes::listing())
+    } else {
+        rows
+    };
+    taimux_core::panes::wire(&rows, fields_asked())
+}
+
+/// The picker's rows: every pane on this server, agent or not, then every
+/// discovered host's.
+///
+/// One `list-panes` serves both halves. It is the one the host discovery always
+/// asked for, now with the fields a plain pane's row needs, so the every-pane
+/// list costs the picker no fork it was not already making.
+fn picker_rows(local: &str) -> String {
+    let listed = taimux_core::panes::listing();
+    let ttys: Vec<(String, String)> = listed
+        .iter()
+        .map(|p| (p.id.clone(), p.tty.clone()))
+        .collect();
+    taimux_cli::remote::all_panes(&taimux_core::panes::with_panes(local, &listed), &ttys)
 }
 
 /// The other half of a resize: open the new popup once the old one is gone.
@@ -1025,21 +1056,23 @@ fn main() {
         // ninth, when each session last said something, and `--background` the
         // tenth, whether a finished turn left work in flight: another host's
         // picker drops a row of any shape it does not know, so a field is only
-        // sent to one that asks for it. See `panes::wire`.
+        // sent to one that asks for it. See `panes::wire`. `--panes` is asked
+        // the same way, and adds a row for every pane running no agent: see
+        // `list_asked`.
         "list" => {
             let rows = taimux_daemon::protocol::rows().unwrap_or_else(|| {
                 let mut p = taimux_core::version::Prober::new();
                 let mut c = HashMap::new();
                 taimux_core::panes::list_rows(&mut p, &mut c)
             });
-            print!("{}", taimux_core::panes::wire(&rows, fields_asked()));
+            print!("{}", list_asked(rows));
             0
         }
         "list-local" => {
             let mut p = taimux_core::version::Prober::new();
             let mut c = HashMap::new();
             let rows = taimux_core::panes::list_rows(&mut p, &mut c);
-            print!("{}", taimux_core::panes::wire(&rows, fields_asked()));
+            print!("{}", list_asked(rows));
             0
         }
         // No daemon needed: the same scan, run in-process. This is what makes the
@@ -1339,18 +1372,15 @@ fn main() {
             );
             0
         }
-        // The picker's row source: this server's agent panes PLUS every
-        // discovered host's. Federation lives here now, and the rule that keeps
+        // The picker's row source: every pane on this server, agent or not, PLUS
+        // every discovered host's. Federation lives here now, and the rule that keeps
         // it safe is unchanged: each host is asked about ITSELF, and `list` stays
         // local-only because it is the wire format those hosts answer with.
         "all-panes" => {
             let mut p = taimux_core::version::Prober::new();
             let mut c = HashMap::new();
             let local = taimux_core::panes::list_rows(&mut p, &mut c);
-            print!(
-                "{}",
-                taimux_cli::remote::all_panes(&local, &taimux_cli::remote::tmux_pane_ttys())
-            );
+            print!("{}", picker_rows(&local));
             0
         }
         // The pane the picker was opened from, resolved THROUGH an ssh window: if
@@ -1642,6 +1672,7 @@ fn main() {
                 outdated: a.iter().any(|x| x == "--outdated"),
                 background: a.iter().any(|x| x == "--background"),
                 with_background: a.iter().any(|x| x == "--with-background"),
+                panes: a.iter().any(|x| x == "--panes"),
                 query: &query,
                 snips: pairs("TAIMUX_SNIPS"),
                 ptitles: pairs("TAIMUX_PTITLES"),
@@ -1693,7 +1724,7 @@ fn help() -> String {
          \n\
          pick            the picker (what prefix+a and F1 run)\n\
          switch <id>     jump to a pane id, local or <host>:<pane>\n\
-         list            the agent sessions here, tab-separated\n\
+         list [--panes]  the agent sessions here, tab-separated, or every pane\n\
          preview <id>    what a session's pane, or transcript, is showing\n\
          handoff <id>    carry a conversation into a different agent\n\
          \n\

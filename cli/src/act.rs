@@ -269,6 +269,22 @@ pub fn restart_one(exe: &str, pane: &str) {
         return; // not a pane id: nothing to act on
     }
 
+    // A pane with no session in it, which the every-pane list puts one Tab
+    // away from every session. Said at once rather than after the plan, which
+    // takes its time to arrive at "nothing to do" and then cannot say why. A
+    // pane with a restart in flight runs a shell for a moment too, and is still
+    // the restart's to report on.
+    let agent = taimux_core::panes::agent_rows()
+        .lines()
+        .any(|l| l.split('\t').next() == Some(pane));
+    if !agent && !taimux_core::restarting::held().contains_key(pane) {
+        clear(&mut out);
+        println!("\x1b[1mtaimux: {} is not running an agent\x1b[0m\n", pane);
+        println!("  There is no session in it to restart.\n");
+        any_key();
+        return;
+    }
+
     let plan = plan_of(exe, &["-n", "--pane", pane]);
     if plan.contains("\nto restart (") || plan.starts_with("to restart (") {
         restart_detached(exe, pane, false);

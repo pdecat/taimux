@@ -179,6 +179,143 @@ pub fn tmux_panes() -> Vec<Pane> {
     }
 }
 
+// ---- every pane, agent or not: the picker's every-pane stop and `list --panes`.
+
+/// The state a row carries for a pane that runs no agent.
+///
+/// A state rather than a flag of its own, because the state field is what every
+/// list already filters on: a row in this state is in the every-pane list and in
+/// no other, and a picker that never asked for such rows never sees one.
+pub const PANE: &str = "pane";
+
+/// What `listing` asks tmux for. The title goes last because it is the one
+/// field that can hold anything at all.
+const LISTING: &str = "#{pane_id}\t#{pane_tty}\t#{session_name}:#{window_index}.#{pane_index}\t#{pane_current_path}\t#{pane_current_command}\t#{host}\t#{window_name}\t#{pane_title}";
+
+/// One pane as `tmux list-panes -a` describes it, for the every-pane list.
+///
+/// Its own ask rather than more fields on `Pane`: that one is the agent scan's,
+/// ported row for row from the bash prototype, and nothing here needs it to
+/// change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub id: String,
+    pub tty: String,
+    pub target: String,
+    pub cwd: String,
+    pub comm: String,
+    pub host: String,
+    pub window: String,
+    pub title: String,
+}
+
+impl Listed {
+    pub fn parse(line: &str) -> Option<Listed> {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 7 || !f[0].starts_with('%') {
+            return None;
+        }
+        Some(Listed {
+            id: f[0].to_string(),
+            tty: f[1].to_string(),
+            target: f[2].to_string(),
+            cwd: f[3].to_string(),
+            comm: f[4].to_string(),
+            host: f[5].to_string(),
+            window: f[6].to_string(),
+            // A tab inside a title is folded into a space rather than read as
+            // the end of the row, which would shift every field a reader takes
+            // by position.
+            title: f[7..].join(" "),
+        })
+    }
+
+    /// What the row says about a pane with no agent in it: the pane's title when
+    /// something set one, else its window's name.
+    ///
+    /// tmux titles every pane with the host name until a program says otherwise,
+    /// so a shell at its prompt would otherwise read as the machine it is on,
+    /// which every row of the list would then say. A title with no letter or
+    /// digit in it says nothing either: a prompt that sets one to `_` was found
+    /// doing it on a dozen panes at once.
+    fn summary(&self) -> &str {
+        let t = self.title.trim();
+        let short = self.host.split('.').next().unwrap_or("");
+        if !t.chars().any(char::is_alphanumeric) || t == self.host || t == short {
+            &self.window
+        } else {
+            &self.title
+        }
+    }
+
+    /// This pane's row, in the ten fields an agent row has.
+    ///
+    /// The command goes where an agent's name would, and everything only an agent
+    /// can report (version, mode, when it last spoke, work left running) is left
+    /// as not known.
+    pub fn row(&self) -> String {
+        let or_q = |s: &str| {
+            if s.is_empty() {
+                "?".to_string()
+            } else {
+                s.to_string()
+            }
+        };
+        format!(
+            "{}\t{}\t{}\t{}\t\t{}\t-\t{}\t-\t-",
+            self.id,
+            self.target,
+            or_q(&self.cwd),
+            or_q(&self.comm),
+            PANE,
+            self.summary()
+        )
+    }
+}
+
+/// Every pane on this server, in tmux's order. One fork, and the picker spends
+/// none more on it: the host discovery it already ran each refresh asked tmux
+/// for the same panes, and now reads them off this.
+pub fn listing() -> Vec<Listed> {
+    crate::tmux::ask_raw(&["list-panes", "-a", "-F", LISTING])
+        .unwrap_or_default()
+        .lines()
+        .filter_map(Listed::parse)
+        .collect()
+}
+
+/// Every pane in tmux's order: its agent row where it has one, else the row
+/// `Listed::row` makes for it.
+///
+/// Merged by pane id rather than appended, so the list reads the way the server
+/// is laid out, each session where its pane is. An agent row whose pane the
+/// listing did not see, one opened between the two asks, is kept at the end
+/// rather than dropped.
+pub fn with_panes(rows: &str, panes: &[Listed]) -> String {
+    let id_of = |l: &str| l.split('\t').next().unwrap_or("").to_string();
+    let agent: HashMap<String, &str> = rows
+        .lines()
+        .filter(|l| !id_of(l).is_empty())
+        .map(|l| (id_of(l), l))
+        .collect();
+    let mut s = String::with_capacity(rows.len() + panes.len() * 64);
+    for p in panes {
+        match agent.get(&p.id) {
+            Some(r) => s.push_str(r),
+            None => s.push_str(&p.row()),
+        }
+        s.push('\n');
+    }
+    for l in rows.lines() {
+        let id = id_of(l);
+        if !id.is_empty() && !panes.iter().any(|p| p.id == id) {
+            s.push_str(l);
+            s.push('\n');
+        }
+    }
+    s
+}
+
 // ---- moved out of main.rs: composing the rows a pane scan turns into.
 /// The full row the picker consumes:
 ///   pane_id \t target \t cwd \t agent \t version \t state \t mode \t title \t last \t bg
@@ -609,5 +746,98 @@ mod tests {
             ("%9".to_string(), "%9\theld".to_string()),
         ]);
         assert_eq!(compose(&panes, &held, live), "%1\tlive\n");
+    }
+
+    fn listed(id: &str, comm: &str, window: &str, title: &str) -> Listed {
+        Listed::parse(&format!(
+            "{id}\t/dev/pts/1\tw:1.1\t/w\t{comm}\tbox.example.com\t{window}\t{title}"
+        ))
+        .expect("a well-formed line")
+    }
+
+    #[test]
+    fn a_listing_line_reads_into_its_fields() {
+        let p = listed("%7", "bash", "tf", "deploy");
+        assert_eq!(
+            (
+                p.id.as_str(),
+                p.tty.as_str(),
+                p.target.as_str(),
+                p.cwd.as_str()
+            ),
+            ("%7", "/dev/pts/1", "w:1.1", "/w")
+        );
+        assert_eq!(
+            (
+                p.comm.as_str(),
+                p.host.as_str(),
+                p.window.as_str(),
+                p.title.as_str()
+            ),
+            ("bash", "box.example.com", "tf", "deploy")
+        );
+        // tmux may leave an unset title off the end altogether
+        let bare = Listed::parse("%7\t/dev/pts/1\tw:1.1\t/w\tbash\tbox\ttf").unwrap();
+        assert_eq!(bare.title, "");
+        // and anything that is not a pane line is not one
+        assert_eq!(Listed::parse("no tabs here"), None);
+        assert_eq!(Listed::parse("x\t\t\t\t\t\t"), None);
+    }
+
+    /// A tab inside a title would otherwise end the title early and push every
+    /// field after it out of place for whatever reads the row by position.
+    #[test]
+    fn a_tab_in_a_title_stays_inside_the_title() {
+        let p = listed("%7", "bash", "tf", "one\ttwo");
+        assert_eq!(p.title, "one two");
+        assert_eq!(p.row().split('\t').count(), 10);
+    }
+
+    /// tmux titles a pane with the host name until something sets one, so a
+    /// shell at its prompt is named for its window instead, and a real title
+    /// is kept.
+    #[test]
+    fn a_pane_with_no_title_of_its_own_is_named_for_its_window() {
+        assert_eq!(listed("%7", "bash", "tf", "").summary(), "tf");
+        assert_eq!(listed("%7", "bash", "tf", "box").summary(), "tf");
+        assert_eq!(
+            listed("%7", "bash", "tf", "box.example.com").summary(),
+            "tf"
+        );
+        assert_eq!(listed("%7", "bash", "tf", "_").summary(), "tf");
+        assert_eq!(
+            listed("%7", "ssh", "lt", "ha ❐ main").summary(),
+            "ha ❐ main"
+        );
+    }
+
+    #[test]
+    fn a_plain_pane_row_has_the_ten_fields_and_the_pane_state() {
+        let r = listed("%7", "tail", "logs", "").row();
+        let f: Vec<&str> = r.split('\t').collect();
+        assert_eq!(
+            f,
+            ["%7", "w:1.1", "/w", "tail", "", PANE, "-", "logs", "-", "-"]
+        );
+    }
+
+    /// The list reads the way the server is laid out: an agent row in its
+    /// pane's place, every other pane around it, and an agent row whose pane
+    /// the listing missed kept at the end rather than lost.
+    #[test]
+    fn every_pane_is_listed_in_tmux_order_with_its_agent_row_where_it_has_one() {
+        let panes = [
+            listed("%1", "bash", "a", ""),
+            listed("%2", "claude", "b", ""),
+            listed("%3", "ssh", "c", ""),
+        ];
+        let rows = "%2\tw:2.1\t/w\tclaude\t2.1.9\tidle\t-\tagent\t-\t-\n\
+                    %9\tw:9.1\t/w\tcodex\t\trun\t-\tlate\t-\t-\n";
+        let out = with_panes(rows, &panes);
+        let ids: Vec<&str> = out.lines().map(|l| l.split('\t').next().unwrap()).collect();
+        assert_eq!(ids, ["%1", "%2", "%3", "%9"]);
+        let states: Vec<&str> = out.lines().map(|l| l.split('\t').nth(5).unwrap()).collect();
+        assert_eq!(states, [PANE, "idle", PANE, "run"]);
+        assert!(out.contains("\tagent\t"), "the agent row is kept whole");
     }
 }

@@ -40,7 +40,9 @@ of its own, and is the first thing a row too long for the window truncates away.
 
 A pane that is an `ssh` into another box's tmux brings **that** server's sessions
 into the same list, labelled by host, with no configuration at all: see
-[Sessions on other hosts](#sessions-on-other-hosts).
+[Sessions on other hosts](#sessions-on-other-hosts). And every other pane, a
+shell, an editor, a log being followed, has a list of its own: see
+[Every pane](#every-pane).
 
 Everything above is about *finding* a session. For Claude Code specifically,
 taimux also puts one **back**: `restart` relaunches the panes a self-update has
@@ -68,6 +70,7 @@ ones. Same pane scan, same reading of what each session is doing. See
 - [Searching what a session said](#searching-what-a-session-said)
 - [Sessions running background work](#sessions-running-background-work)
 - [Sessions running outdated code](#sessions-running-outdated-code)
+- [Every pane](#every-pane)
 - [Past sessions](#past-sessions)
 - [Carrying a conversation into another agent](#carrying-a-conversation-into-another-agent)
 - [Sessions on other hosts](#sessions-on-other-hosts)
@@ -657,7 +660,7 @@ Inside the picker:
 | click          | put the cursor on that row       |
 | double-click   | …and switch to it, as `Enter` would |
 | `Enter`        | switch to the pane (and zoom it), or [reopen a past session in its own tool](#past-sessions) |
-| `Tab`          | cycle the list: all → waiting → working → idle → [background](#sessions-running-background-work) → [outdated](#sessions-running-outdated-code) → [past](#past-sessions) → all |
+| `Tab`          | cycle the list: all → waiting → working → idle → [background](#sessions-running-background-work) → [outdated](#sessions-running-outdated-code) → [every pane](#every-pane) → [past](#past-sessions) → all |
 | `Shift-Tab`    | …the same ring, backwards       |
 | `Ctrl-r`       | refresh the list now            |
 | `Ctrl-/`       | toggle the preview              |
@@ -677,8 +680,8 @@ running code a self-update has already replaced. `Tab` gathers those rows into a
 [list of their own](#sessions-running-outdated-code), so they can be dealt with
 without hunting for the yellow. They inherit every refusal the
 command makes on its own, so a pane that is working, holding a permission dialog,
-already current, running another agent, or whose conversation cannot be
-identified is left alone. A mistyped chord is a no-op, not a lost turn. A pane
+already current, running another agent or none at all, or whose conversation
+cannot be identified is left alone. A mistyped chord is a no-op, not a lost turn. A pane
 showing a [background session](#in-claude-codes-own-words) is restarted too, by
 [respawning its worker](#restarting-a-background-session) rather than by retyping
 the pane.
@@ -1096,6 +1099,54 @@ version against (no launcher under `~/.local/share/claude/versions/`, or
 Tab skips it rather than landing on a list that could only ever be empty,
 exactly as it skips the past list without a sessions cache.
 
+## Every pane
+
+Every list above holds sessions, so a pane running a shell, an editor or a
+`tail -f` is in none of them, and a picker you reach for to move around has
+nowhere to send you when that is the pane you want. Tab's seventh stop is every
+pane on the server, the sessions among them:
+
+```
+every pane                                                                 6/6
+
+  work:1.1        Refactor auth middleware      webapp/api      claude 2.1.229
+  work:2.1        logs                          webapp/api        tail
+● work:3.1        frontend                      webapp/frontend   nvim
+  ops:1.1       ✳ Fix the flaky CI pipeline     infra/terraform claude 2.1.229
+  ops:2.1         box ❐ main ● 1 main           ~                  ssh
+  box/main:1.4    notes                         ~/notes           bash
+```
+
+A pane with no session in it gets a row from what tmux already knows about it.
+The **command** it is running stands where an agent's name would, in the grey of
+the path, so the sessions still stand out among the shells. The **summary** is
+the pane's title when something set one, and the window's name otherwise: tmux
+titles every pane with the host name until a program says otherwise, so a shell
+at its prompt would read as the machine it is on, on every row. A title with no
+letter or digit in it says nothing either, and is passed over the same way.
+
+The list is in **tmux's order**, each session where its pane is, so it doubles
+as a map of the server. Everything that works from a pane works here: `Enter`
+switches to it, another host's included, the preview shows its screen, typing
+filters, and the cursor opens on the pane you came from. What only a session has
+does not: there is no state, no version and nothing said to search, and `Ctrl-x`
+and `Ctrl-o` say there is no session in it rather than going looking for one.
+
+It costs the picker **nothing it was not already doing**. The host discovery
+behind [Sessions on other hosts](#sessions-on-other-hosts) asks tmux for every
+pane on each refresh, and now asks for the few fields a row needs along with
+them. Nothing about a pane with no agent is read off its process or its screen,
+so there is no capture and no `/proc` read for it. These rows come back with
+every scan, in a state of their own, `pane`, which is how every other list
+leaves them out.
+
+**Other hosts' panes** are in it too: the picker asks each one for
+`list --panes`. A host whose taimux predates the flag answers with its sessions
+alone, so its other panes are missing from this list and nothing else changes.
+
+The stop is always in the ring, just before the past list, which stays the last
+stop: `Shift-Tab` from the first list still lands on the past one.
+
 ## Past sessions
 
 Everything above lists **panes**, so everything above can only find a session
@@ -1400,9 +1451,12 @@ fields it knows and says "its taimux answers in another format" for the rest, so
 said something (what `Ctrl-s` sorts the lists on), only to a picker that asks
 with `list --since`, and the tenth, whether a finished turn left work in flight
 (what the [background stop](#sessions-running-background-work) lists), only to
-one that asks with `--background`. A taimux too old to know a flag ignores it,
-and answers the fields it always did: its sessions are listed as before, simply
-sort after the dated ones, and are never in the background list.
+one that asks with `--background`. `--panes` is asked the same way, and adds a
+row for every pane running no agent, for the [every-pane list](#every-pane): a
+picker that predates it would show those rows in every list. A taimux too old to
+know a flag ignores it, and answers the fields it always did: its sessions are
+listed as before, simply sort after the dated ones, and are never in the
+background list.
 
 **Enter** puts that host's tmux on the pane you picked, *then* takes you to the
 pane ssh is running in, so the window is already right when you land. The remote

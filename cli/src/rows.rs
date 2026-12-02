@@ -332,6 +332,10 @@ struct Item {
     /// The one row a host that could not answer keeps in the list. Left out of
     /// the shortening and printed whole: the host name IS the message.
     note: bool,
+    /// A pane running no agent, which only the every-pane list holds. Its
+    /// command stands where an agent's name would, painted as quietly as the
+    /// path, so the sessions in that list still stand out from the shells.
+    plain: bool,
     /// The last two components, capped, as the row shows it.
     path: String,
     /// The whole thing, as the preview header shows it.
@@ -376,6 +380,11 @@ pub struct Input<'a> {
     /// idle. Only the list grows: the row keeps its state and its marker, so it
     /// still shows as idle in it.
     pub with_background: bool,
+    /// Keep the rows of panes running no agent, the ones in state `pane`, which
+    /// every list but the every-pane one leaves out. They come in on the same
+    /// scan as the sessions, so this is the only thing that keeps them out of
+    /// the lists of what sessions are doing.
+    pub panes: bool,
     pub query: &'a str,
     /// pane id to the snippet of what that session said, when searching.
     ///
@@ -415,6 +424,10 @@ pub fn build(lines: &str, input: &Input) -> Vec<Row> {
             continue;
         }
         let state = f[5];
+        let plain = state == taimux_core::panes::PANE;
+        if plain && !input.panes {
+            continue;
+        }
         // Nothing at all is "not known", which is every row from a host whose
         // taimux predates the field, and so is anything other than `bg`.
         let bg = f.get(9) == Some(&"bg");
@@ -461,6 +474,7 @@ pub fn build(lines: &str, input: &Input) -> Vec<Row> {
             title: f.get(7).copied().unwrap_or("").to_string(),
             host,
             note,
+            plain,
             path: path_display(cwd, input.home),
             cwd: cwd.to_string(),
             session,
@@ -561,8 +575,9 @@ pub fn build(lines: &str, input: &Input) -> Vec<Row> {
         let mut sum = summary_of(&it.title).to_string();
         // Nothing on the pane: fall back to what its conversation calls itself.
         // claude sets a title at a turn boundary, so a session restored by
-        // tmux-resurrect and not prompted since has nothing there.
-        if sum.is_empty() {
+        // tmux-resurrect and not prompted since has nothing there. Never for a
+        // pane with no agent in it, whatever its id once ran.
+        if sum.is_empty() && !it.plain {
             if let Some(t) = input.ptitles.get(&it.id) {
                 sum = t.clone();
             }
@@ -608,7 +623,9 @@ pub fn build(lines: &str, input: &Input) -> Vec<Row> {
         // mystery, and the words typed are now ON it, which is what lets the
         // matcher keep working in the ordinary way rather than being handed a
         // blob it would match everything against.
-        let snip = input.snips.get(&it.id).filter(|_| {
+        // Never on a pane with no agent in it: whatever an index still holds
+        // under its id was said by a session that has left it.
+        let snip = input.snips.get(&it.id).filter(|_| !it.plain).filter(|_| {
             !says_it(
                 &format!("{} {} {} {} {}", plabel, sum, it.path, it.agent, it.version),
                 &terms,
@@ -632,7 +649,8 @@ pub fn build(lines: &str, input: &Input) -> Vec<Row> {
                 cells.push(cell(spaces(agw), PLAIN));
             } else {
                 cells.push(cell(spaces(agw - vlen(&it.agent)), PLAIN));
-                cells.push(cell(it.agent.clone(), mode_paint(&it.mode)));
+                let paint = if it.plain { PATH } else { mode_paint(&it.mode) };
+                cells.push(cell(it.agent.clone(), paint));
             }
             if verw > 0 {
                 if it.version.is_empty() {
@@ -1203,5 +1221,75 @@ mod tests {
             eight.iter().map(Row::plain).collect::<Vec<_>>(),
             "the field changes nothing on screen"
         );
+    }
+
+    /// Two sessions and the shell between them, as one scan brings them back.
+    const MIXED: &str = "%1\tw:1.1\t/home/p/a\tclaude\t2.1.229\tidle\t-\tagent one\t-\t-\n\
+                         %2\tw:2.1\t/home/p/b\tbash\t\tpane\t-\tlogs\t-\t-\n\
+                         ha:%3\tm:1.1\t/home/p/c\tssh\t\tpane\t-\tjump\t-\t-\n\
+                         %4\tw:3.1\t/home/p/d\tcodex\t0.9\tinput\t-\tagent two\t-\t-\n";
+
+    /// Every list of what sessions are doing leaves the panes with no session
+    /// in them out, whatever its filter: they come in on the same scan.
+    #[test]
+    fn a_pane_with_no_agent_is_in_no_list_but_the_every_pane_one() {
+        let ids = |input: &Input| -> Vec<String> {
+            build(MIXED, input).into_iter().map(|r| r.pane_id).collect()
+        };
+        assert_eq!(ids(&Input::default()), ["%1", "%4"]);
+        assert_eq!(
+            ids(&Input {
+                only: "idle",
+                ..Default::default()
+            }),
+            ["%1"]
+        );
+        assert_eq!(
+            ids(&Input {
+                panes: true,
+                ..Default::default()
+            }),
+            ["%1", "%2", "ha:%3", "%4"],
+            "every pane, in the order the scan has them, another host's included"
+        );
+    }
+
+    /// In the every-pane list the command stands where an agent's name would,
+    /// as quiet as the path, so a session still reads as one among the shells.
+    #[test]
+    fn a_plain_panes_command_is_painted_like_the_path() {
+        let r = build(
+            MIXED,
+            &Input {
+                panes: true,
+                width: 100,
+                ..Default::default()
+            },
+        );
+        let paint_of =
+            |row: &Row, text: &str| row.cells.iter().find(|c| c.text == text).map(|c| c.paint);
+        assert_eq!(paint_of(&r[1], "bash"), Some(PATH));
+        assert_eq!(paint_of(&r[0], "claude"), Some(MODE_ASK));
+        assert!(r[1].plain().contains("logs"), "the summary it was given");
+    }
+
+    /// An index can still hold what a session said under a pane id it has since
+    /// left. A shell in that pane is not where those words are.
+    #[test]
+    fn a_plain_pane_never_carries_a_snippet_or_a_borrowed_title() {
+        let rows = "%2\tw:2.1\t/home/p/b\tbash\t\tpane\t-\t\t-\t-\n";
+        let r = build(
+            rows,
+            &Input {
+                panes: true,
+                width: 100,
+                query: "deploy",
+                snips: HashMap::from([("%2".to_string(), "…deploy…".to_string())]),
+                ptitles: HashMap::from([("%2".to_string(), "old talk".to_string())]),
+                ..Default::default()
+            },
+        );
+        assert!(!r[0].plain().contains('⌕'));
+        assert!(!r[0].plain().contains("old talk"));
     }
 }

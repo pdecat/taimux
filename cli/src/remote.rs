@@ -64,7 +64,12 @@ const INDEX_DUMP_CMD: &str = "index-dump";
 /// `--since` asks for, and one too old for both answers the eight fields it
 /// always did, since `list` read no arguments then. `render` takes all three
 /// as they are, so asking for more costs an older host nothing.
-const LIST_CMD: &str = "list --since --background";
+///
+/// `--panes` adds a row for every pane over there that runs no agent, in state
+/// `pane`, for the every-pane list. A host too old to know it answers with its
+/// agent rows alone, so its plain panes are missing from that one list and
+/// nothing else changes.
+const LIST_CMD: &str = "list --since --background --panes";
 
 fn now() -> i64 {
     SystemTime::now()
@@ -793,7 +798,28 @@ mod tests {
             render("ha", &d),
             "ha:%6\tmain:1.7\t/w\tclaude\t2.1.1\tidle\t-\tover there\t1700000000000\tbg\n"
         );
-        assert!(LIST_CMD.ends_with(" --background"));
+        assert!(LIST_CMD.contains(" --background"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// …and one asked `--panes` sends a row for every pane running no agent,
+    /// taken whole as well: the every-pane list is the only one that shows it,
+    /// and that is decided where the rows are laid out, not here.
+    #[test]
+    fn a_reply_carrying_a_plain_pane_is_taken_whole() {
+        let d = fixture("p");
+        std::fs::write(
+            d.join("ha"),
+            "ok 100\n%6\tmain:1.7\t/w\tclaude\t2.1.1\tidle\t-\tover there\t-\t-\n\
+             %8\tmain:2.1\t/w\tbash\t\tpane\t-\tlogs\t-\t-\n",
+        )
+        .unwrap();
+        assert_eq!(
+            render("ha", &d),
+            "ha:%6\tmain:1.7\t/w\tclaude\t2.1.1\tidle\t-\tover there\t-\t-\n\
+             ha:%8\tmain:2.1\t/w\tbash\t\tpane\t-\tlogs\t-\t-\n"
+        );
+        assert!(LIST_CMD.ends_with(" --panes"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

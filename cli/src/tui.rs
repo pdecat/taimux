@@ -63,12 +63,14 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// Which list is on screen. Tab steps round the cycle.
 ///
 /// The first four are the same question asked of the same list, and the last
-/// three are not states at all: Background and Outdated ask different questions
+/// four are not states at all: Background and Outdated ask different questions
 /// of it (what did this session leave RUNNING, what code is it running, rather
-/// than what is it doing), and Dead changes what the list IS. So they sit at the
-/// far end, in that order, rather than between two states of a running session.
-/// Background comes first of them because it is nearest to idle, where most of
-/// its rows are.
+/// than what is it doing), and Panes and Dead change what the list IS, every
+/// pane on the server whether a session runs in it or not, and the sessions
+/// that have ended. So they sit at the far end, in that order, rather than
+/// between two states of a running session. Background comes first of them
+/// because it is nearest to idle, where most of its rows are, and Dead stays
+/// last, the one stop with no pane in it at all.
 ///
 /// Run is the one state list that also takes rows outside its state: the
 /// sessions Background lists, since work a finished turn left running is still
@@ -81,6 +83,7 @@ pub enum Mode {
     Idle,
     Background,
     Outdated,
+    Panes,
     Dead,
 }
 
@@ -102,6 +105,9 @@ impl Mode {
             Mode::Idle => "idle",
             Mode::Background => "",
             Mode::Outdated => "",
+            // Every row, the panes with no session in them as well: those ride
+            // on `Input::panes`, since a pane is not a state of a session.
+            Mode::Panes => "",
             Mode::Dead => "dead",
         }
     }
@@ -116,6 +122,7 @@ impl Mode {
             Mode::Idle => "idle at the prompt",
             Mode::Background => "running background work",
             Mode::Outdated => "running outdated code",
+            Mode::Panes => "every pane",
             Mode::Dead => "past sessions",
         }
     }
@@ -130,6 +137,7 @@ impl Mode {
             Mode::Idle => "idle",
             Mode::Background => "background",
             Mode::Outdated => "outdated",
+            Mode::Panes => "panes",
             Mode::Dead => "dead",
         }
     }
@@ -141,6 +149,7 @@ impl Mode {
             "idle" => Mode::Idle,
             "background" => Mode::Background,
             "outdated" => Mode::Outdated,
+            "panes" => Mode::Panes,
             "dead" => Mode::Dead,
             _ => Mode::All,
         }
@@ -155,8 +164,9 @@ impl Mode {
     /// time round.
     ///
     /// The background stop is always on, as the states are: it can be empty
-    /// right now, but nothing about the machine says it always will be.
-    fn cycle(ended: bool, outdated: bool) -> [(Mode, bool); 7] {
+    /// right now, but nothing about the machine says it always will be. So is
+    /// the every-pane stop, which never is: the picker is itself in a pane.
+    fn cycle(ended: bool, outdated: bool) -> [(Mode, bool); 8] {
         [
             (Mode::All, true),
             (Mode::Input, true),
@@ -164,6 +174,7 @@ impl Mode {
             (Mode::Idle, true),
             (Mode::Background, true),
             (Mode::Outdated, outdated),
+            (Mode::Panes, true),
             (Mode::Dead, ended),
         ]
     }
@@ -185,7 +196,7 @@ impl Mode {
     }
 
     /// One step round: all, waiting, working, idle, background, outdated,
-    /// ended, all.
+    /// every pane, ended, all.
     fn next(self, ended: bool, outdated: bool) -> Mode {
         self.step(false, ended, outdated)
     }
@@ -704,6 +715,11 @@ fn empty_note(
     } else if mode == Mode::Dead {
         lines.push("No past conversations have been found here yet.".into());
         lines.push("They are remembered as sessions come and go.".into());
+    } else if mode == Mode::Panes {
+        // Only a row source that lists no panes at all gets here: tmux always
+        // has one, the pane the picker was opened from.
+        lines.push("No panes were found.".into());
+        lines.push("Tab moves on to the next list.".into());
     } else if nothing_scanned {
         lines.push("No agent sessions on this machine.".into());
         lines.push(
@@ -724,6 +740,19 @@ fn empty_note(
         .into_iter()
         .map(|l| Line::from(format!("  {}", l)))
         .collect()
+}
+
+/// Whether a scan found no session at all: no row in it but the panes with no
+/// agent in them, which it always brings back as well (see `Mode::Panes`).
+///
+/// Asked of the scan rather than of whether it is empty, which it used to be and
+/// can no longer be: every pane is in it, so a machine with nothing running
+/// would read as one whose sessions are all in some other state.
+fn no_sessions(tsv: &str) -> bool {
+    !tsv.lines().any(|l| {
+        let f: Vec<&str> = l.split('\t').collect();
+        f.len() >= 7 && f[5] != taimux_core::panes::PANE
+    })
 }
 
 /// The border label: which list and in what order, whether the timer and text
@@ -1459,6 +1488,8 @@ impl App {
                 // The working list takes those rows too, and loses them the same
                 // way as their work reports back.
                 with_background: mode == Mode::Run,
+                // The one list that also holds the panes no session runs in.
+                panes: mode == Mode::Panes,
                 query: &self.query,
                 snips: self.snippets(mode),
                 // A live pane can publish no title at all: claude sets one at a
@@ -1837,7 +1868,7 @@ pub fn run(src: Source) -> std::io::Result<Outcome> {
                         // have the mode filter applied, so one idle session
                         // viewed through the waiting list read as a machine
                         // with nothing running on it at all.
-                        app.tsv.trim().is_empty(),
+                        no_sessions(&app.tsv),
                         app.src.ended.is_some(),
                         search_enabled() && !app.searching(),
                         app.live_hits,
@@ -2798,7 +2829,7 @@ mod tests {
     #[test]
     fn tab_steps_round_the_cycle_and_starts_over() {
         let mut m = Mode::All;
-        let seen: Vec<Mode> = (0..7)
+        let seen: Vec<Mode> = (0..8)
             .map(|_| {
                 m = m.next(true, true);
                 m
@@ -2812,6 +2843,7 @@ mod tests {
                 Mode::Idle,
                 Mode::Background,
                 Mode::Outdated,
+                Mode::Panes,
                 Mode::Dead,
                 Mode::All
             ]
@@ -2823,7 +2855,7 @@ mod tests {
     #[test]
     fn shift_tab_steps_the_other_way_round_the_cycle() {
         let mut m = Mode::All;
-        let seen: Vec<Mode> = (0..7)
+        let seen: Vec<Mode> = (0..8)
             .map(|_| {
                 m = m.prev(true, true);
                 m
@@ -2833,6 +2865,7 @@ mod tests {
             seen,
             vec![
                 Mode::Dead,
+                Mode::Panes,
                 Mode::Outdated,
                 Mode::Background,
                 Mode::Idle,
@@ -2848,6 +2881,7 @@ mod tests {
             Mode::Idle,
             Mode::Background,
             Mode::Outdated,
+            Mode::Panes,
             Mode::Dead,
         ] {
             assert_eq!(m.next(true, true).prev(true, true), m);
@@ -2859,10 +2893,10 @@ mod tests {
     /// picker in a mode with no rows in it.
     #[test]
     fn the_ended_mode_is_skipped_without_a_sessions_cache() {
-        assert_eq!(Mode::Background.next(false, false), Mode::All);
-        assert_eq!(Mode::Background.next(true, false), Mode::Dead);
+        assert_eq!(Mode::Panes.next(false, false), Mode::All);
+        assert_eq!(Mode::Panes.next(true, false), Mode::Dead);
         // and backwards it is skipped the same way
-        assert_eq!(Mode::All.prev(false, false), Mode::Background);
+        assert_eq!(Mode::All.prev(false, false), Mode::Panes);
         assert_eq!(Mode::All.prev(true, false), Mode::Dead);
     }
 
@@ -2872,13 +2906,47 @@ mod tests {
     #[test]
     fn the_outdated_mode_is_skipped_when_no_version_is_installed() {
         assert_eq!(Mode::Background.next(false, true), Mode::Outdated);
-        assert_eq!(Mode::Outdated.next(false, true), Mode::All);
-        assert_eq!(Mode::Outdated.next(true, true), Mode::Dead);
-        // both gates off: background is the last stop
-        assert_eq!(Mode::Background.next(false, false), Mode::All);
-        // …and going back from the first stop skips it just the same
-        assert_eq!(Mode::All.prev(false, false), Mode::Background);
-        assert_eq!(Mode::All.prev(false, true), Mode::Outdated);
+        assert_eq!(Mode::Outdated.next(false, true), Mode::Panes);
+        // both gates off: background goes straight on to every pane
+        assert_eq!(Mode::Background.next(false, false), Mode::Panes);
+        // …and going back from every pane skips it just the same
+        assert_eq!(Mode::Panes.prev(false, false), Mode::Background);
+        assert_eq!(Mode::Panes.prev(false, true), Mode::Outdated);
+    }
+
+    /// The every-pane stop is always in the ring, as the states are, and sits
+    /// just before the past list, which stays the last stop.
+    #[test]
+    fn the_every_pane_mode_is_always_on_just_before_the_past_list() {
+        for (ended, outdated) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(Mode::Dead.prev(true, outdated), Mode::Panes);
+            assert_eq!(
+                Mode::Panes.next(ended, outdated),
+                if ended { Mode::Dead } else { Mode::All }
+            );
+        }
+        assert_eq!(Mode::from_key(Mode::Panes.key()), Mode::Panes);
+        assert_eq!(Mode::Panes.filter(), "");
+    }
+
+    /// A machine with only shells on it has no sessions, even though every one
+    /// of its panes is in the scan: the note says so rather than claiming the
+    /// sessions are all in some other list.
+    #[test]
+    fn a_scan_of_only_plain_panes_found_no_session() {
+        assert!(no_sessions(""));
+        assert!(no_sessions("%1\tw:1.1\t/w\tbash\t\tpane\t-\tlogs\t-\t-\n"));
+        assert!(!no_sessions(
+            "%1\tw:1.1\t/w\tbash\t\tpane\t-\tlogs\t-\t-\n\
+             %2\tw:2.1\t/w\tclaude\t2.1\tidle\t-\tone\t-\t-\n"
+        ));
+        // a host that stopped answering is still something the scan found
+        assert!(!no_sessions("ha:!\tha\t-\t-\t\tunknown\t-\tunreachable\n"));
+        let note: Vec<String> = empty_note(Mode::Panes, "", false, true, false, false, 0)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert!(note.iter().any(|l| l.contains("No panes were found")));
     }
 
     /// The background stop is never skipped, as no state stop is: it comes

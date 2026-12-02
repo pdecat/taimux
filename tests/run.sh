@@ -903,6 +903,38 @@ if [ -x "$WBIN" ]; then
   hasnt "…and nothing still sends the old name" \
         "$(cat "$HERE/../cli/src/remote.rs")" "_index --dump"
 
+  # `--panes`, asked in a tmux server of its own so the answer is known in
+  # advance: two panes, neither running an agent. Without the flag that is
+  # nothing at all, which is what every picker from before the every-pane list
+  # is sent: it would show such a row in every list, in a state it has never
+  # heard of.
+  LSOCK="taimux-listpanes-$$"
+  ltmux() { tmux -f /dev/null -L "$LSOCK" "$@"; }
+  if command -v tmux >/dev/null 2>&1; then
+    LP="$TMP/listpanes"; mkdir -p "$LP"
+    # The listing runs in the second window, so the first is there already.
+    ltmux new-session -d -s lp -n one -x 100 -y 10 "sleep 20" 2>/dev/null
+    ltmux new-window -d -t lp -n two \
+      "'$WBIN' list > '$LP/bare'; '$WBIN' list --panes > '$LP/panes'; \
+       '$WBIN' list --panes --since --background > '$LP/ten'; : > '$LP/done'; sleep 20" 2>/dev/null
+    n=0; while [ "$n" -lt 100 ] && [ ! -e "$LP/done" ]; do n=$((n+1)); sleep 0.05; done
+    eq "list sends no row for a pane with no agent in it" "" "$(cat "$LP/bare" 2>/dev/null)"
+    eq "…and list --panes one for each pane"  "2" "$(wc -l < "$LP/panes" | tr -d ' ')"
+    eq "…every one in the pane state"         "pane" \
+       "$(cut -f6 "$LP/panes" | sort -u | tr -d '\n')"
+    eq "…in the eight fields, until more are asked for" "8" \
+       "$(awk -F'\t' '{print NF}' "$LP/panes" | sort -u | tr -d '\n')"
+    eq "…and ten when they are"               "10" \
+       "$(awk -F'\t' '{print NF}' "$LP/ten" | sort -u | tr -d '\n')"
+    eq "…in tmux's order, each named for its window" "lp:0.0 one,lp:1.0 two" \
+       "$(awk -F'\t' '{printf "%s%s %s", (NR>1 ? "," : ""), $2, $8}' "$LP/panes")"
+    has "…with the command where an agent's name would be" \
+        "$(cut -f4 "$LP/panes" | tr '\n' ' ')" "sleep"
+    ltmux kill-server 2>/dev/null
+  else
+    skip "list --panes (no tmux here to list panes of)"
+  fi
+
   unset TAIMUX_SOCKET
 else
   skip "the wire format (no taimux built; run just build)"
@@ -1662,6 +1694,7 @@ printf '%%02\twork:2.1\t/tmp/p2\tclaude\t2.1.229\tinput\t-\trow-02\n'
 printf '%%03\twork:3.1\t/tmp/p3\tclaude\t2.1.243\trun\t-\trow-03\t-\tbg\n'
 printf '%%04\tops:1.1\t/tmp/p4\tgemini\t0.41.2\tidle\t-\trow-04\n'
 printf 'ha:%%05\tops:2.1\t/tmp/p5\tclaude\t2.1.229\tidle\t-\trow-05\n'
+printf '%%06\tsh:1.1\t/tmp/p6\tbash\t\tpane\t-\trow-06\t-\t-\n'
 OFEED
   chmod +x "$OT/feed"
 
@@ -1689,6 +1722,10 @@ OFEED
      HOME=$OT/home XDG_RUNTIME_DIR=$OT/run $KBIN tui >$OT/chosen 2>$OT/err" 2>/dev/null
 
   oexpect "the picker opens on the whole list"      "agent sessions"
+  # Every session, and not the shell the same scan brought back with them.
+  sleep 0.3
+  eq "…of sessions, the pane with none in it left out" \
+     "row-01 row-02 row-03 row-04 row-05" "$(orows)"
   otab; oexpect "tab: the sessions waiting"         "waiting for an answer"
   otab; oexpect "…then the ones working"            "working"
   otab; oexpect "…then the idle ones"               "idle at the prompt"
@@ -1702,6 +1739,12 @@ OFEED
   # it rather than sitting inside one of them.
   sleep 0.3
   eq "…which is every row a restart would act on" "row-01 row-02" "$(orows)"
+  otab; oexpect "…then every pane"                  "every pane"
+  # The one list that changes what the list IS: the shell is in it, and so is
+  # every session, another host's included.
+  sleep 0.3
+  eq "…which is every row, the pane with no session in it too" \
+     "row-01 row-02 row-03 row-04 row-05 row-06" "$(orows)"
   otab; oexpect "…and round to the whole list again" "agent sessions"
 
   # The version column and the list have to agree, since both answer "would
@@ -1724,7 +1767,8 @@ OFEED
      HOME=$OT/bare XDG_RUNTIME_DIR=$OT/run $KBIN tui >/dev/null 2>&1" 2>/dev/null
   owait "agent sessions"
   otab; otab; otab; otab; owait "running background work"
-  otab; oexpect "with no claude installed, background is the last stop" "agent sessions"
+  otab; oexpect "with no claude installed, background goes on to every pane" "every pane"
+  otab; oexpect "…which goes round to the whole list" "agent sessions"
   otmux kill-server 2>/dev/null
 fi
 
@@ -2131,7 +2175,13 @@ else
 [ "${1:-}" = _panes ] || exit 1
 printf '%%01\twork:1.1\t/tmp/p1\tclaude\t2.1.229\tidle\t-\trow-01\n'
 EFEED
-  chmod +x "$ET/none" "$ET/one"
+  # …and one with nothing running but a shell, which the scan lists all the same.
+  cat > "$ET/shell" <<'EFEED'
+#!/usr/bin/env bash
+[ "${1:-}" = _panes ] || exit 1
+printf '%%01\twork:1.1\t/tmp/p1\tbash\t\tpane\t-\trow-01\t-\t-\n'
+EFEED
+  chmod +x "$ET/none" "$ET/one" "$ET/shell"
   eup() {   # $1 = which feed
     etmux new-session -d -x 84 -y 14 \
       "TAIMUX_SELF=$ET/$1 TAIMUX_SEARCH=0 TAIMUX_SESSIONS=0 TAIMUX_REMOTE=0 \
@@ -2158,6 +2208,17 @@ EFEED
   etmux send-keys Escape 2>/dev/null
   n=0; while [ "$n" -lt 40 ] && [ ! -s "$ET/chosen" ]; do n=$((n+1)); sleep 0.05; done
   eq "…and Esc closes it, choosing nothing" "" "$(cat "$ET/chosen" 2>/dev/null)"
+  etmux kill-server 2>/dev/null; sleep 0.3
+
+  # Every pane is in the scan now, so the scan is never empty on a machine with
+  # a shell on it. It is still a machine with no sessions, and has to say so.
+  eup shell
+  if ewait "No agent sessions on this machine"; then
+    ok "a machine with only a shell is still one with no sessions"
+  else
+    no "a machine with only a shell is still one with no sessions" \
+       "screen: [$(etmux capture-pane -p | sed -n '4p')]"
+  fi
   etmux kill-server 2>/dev/null; sleep 0.3
 
   # One session running, viewed through a state it is not in: that is a
