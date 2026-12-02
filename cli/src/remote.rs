@@ -87,20 +87,48 @@ pub fn enabled() -> bool {
 /// The time limit is the ONLY way out of a popup whose helper wedges: a child
 /// that swallows ctrl-c cannot be escaped from, because the parent waits for it
 /// either way. So nothing on the picker's path may be given a long one.
+///
+/// **The output is read while the child runs**, on a thread of its own. It used
+/// to be read once the child had exited, which only works while the output fits
+/// in the pipe: past 64 KiB the child blocks writing the rest, never exits, and
+/// is killed at the deadline. Every host's `index-dump` is bigger than that (155
+/// KB and 4.8 MB on the first two measured), so remote content search fetched
+/// nothing from anywhere, and each refresh sat out the full timeout per host
+/// with the index lock held, which starved the LOCAL refreshes as well.
+///
+/// The deadline covers the read too: whatever the child started can hold the
+/// pipe open after the child itself is gone, and waiting for that to close is
+/// as unbounded as waiting for the child was.
 fn bounded(secs: u64, mut cmd: Command) -> (i32, String) {
     let Ok(mut child) = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else {
         return (255, String::new());
     };
     let deadline = Instant::now() + Duration::from_secs(secs);
-    let mut out = child.stdout.take();
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(mut out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+    }
     loop {
         match child.try_wait() {
             Ok(Some(st)) => {
-                let mut s = String::new();
-                if let Some(o) = out.as_mut() {
-                    let _ = o.read_to_string(&mut s);
-                }
-                return (st.code().unwrap_or(255), s);
+                // Not a zero wait even on the deadline itself: a child that
+                // exited just in time has its output on the way, not lost.
+                let left = deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(200));
+                return match rx.recv_timeout(left) {
+                    // Lossy, so one stray byte does not cost the whole answer.
+                    Ok(buf) => (
+                        st.code().unwrap_or(255),
+                        String::from_utf8_lossy(&buf).into_owned(),
+                    ),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (124, String::new()),
+                    Err(_) => (st.code().unwrap_or(255), String::new()),
+                };
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
@@ -534,16 +562,23 @@ pub fn index_dump() -> String {
 /// as "an old host, nothing to see". The name has to match a subcommand in
 /// main.rs exactly, which is why it is the named constant below and why the
 /// suite asserts the old spelling appears nowhere in this file.
-pub fn index_fetch(host: &str, dir: &Path) {
+///
+/// It then went unnoticed a second time, with the right name: every answer was
+/// bigger than a pipe holds, `bounded` read it only after the exit that could
+/// never come, and the kill at the deadline looked like one more old host. So
+/// the outcome is returned, ssh's status and how many panes came back, for the
+/// caller to leave where it can be read.
+pub fn index_fetch(host: &str, dir: &Path) -> (i32, usize) {
     let (rc, out) = ssh(
         host,
         &format!("{} {}", REMOTE_TAIMUX, INDEX_DUMP_CMD),
         env::num("TAIMUX_SEARCH_SSH_TIMEOUT", 20),
     );
     if rc != 0 {
-        return;
+        return (rc, 0);
     }
     let n = now();
+    let mut got = 0;
     for line in out.lines() {
         let Some((pane, blob)) = line.split_once('\t') else {
             continue;
@@ -554,7 +589,9 @@ pub fn index_fetch(host: &str, dir: &Path) {
         let id = format!("{}:{}", host, pane);
         let f = dir.join(index::key_for(&id));
         let _ = std::fs::write(&f, format!("idx 0 {} {} -\n{}\n", n, id, blob));
+        got += 1;
     }
+    (rc, got)
 }
 
 /// Every discovered host's index, on its own longer TTL.
@@ -579,8 +616,21 @@ pub fn index_remote(panes: &[(String, String)]) {
         }
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(&stampfile, format!("{}\n", n));
-        index_fetch(&h, &dir);
+        let (rc, got) = index_fetch(&h, &dir);
+        // A file of its own rather than more fields in the stamp: an older
+        // taimux reads the stamp as one number, and one that failed to parse
+        // would have it fetch on every pass.
+        let _ = std::fs::write(dir.join(format!(".{}.fetch", h)), fetch_note(n, rc, got));
     }
+}
+
+/// What came of one host's index fetch, as `.<host>.fetch` keeps it:
+/// `<when> <ssh status> <panes> <why>`. Both silent failures this fetch has had
+/// would have read `124 0 timed out` or `1 0 ssh failed` here, against a stamp
+/// that went on looking healthy.
+fn fetch_note(when: i64, rc: i32, got: usize) -> String {
+    let why = if rc == 0 { "ok" } else { ssh_why(rc) };
+    format!("{} {} {} {}\n", when, rc, got, why)
 }
 
 /// A row's pane id is either a local `%17` or a remote `<host>:%6`.
@@ -658,6 +708,57 @@ pub fn all_panes(local: &str, panes: &[(String, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sh(script: &str) -> Command {
+        let mut c = Command::new("sh");
+        c.args(["-c", script]);
+        c
+    }
+
+    /// More than a pipe holds. This blocked on the write until the deadline
+    /// killed it, and it is what every host's `index-dump` answered with, so
+    /// remote content search never had anything to search.
+    #[test]
+    fn output_bigger_than_a_pipe_is_read_not_killed() {
+        let t = Instant::now();
+        let (rc, out) = bounded(10, sh("yes | head -c 300000"));
+        assert_eq!(rc, 0);
+        assert_eq!(out.len(), 300000);
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_child_still_running_at_the_deadline_is_killed() {
+        let t = Instant::now();
+        let (rc, out) = bounded(1, sh("echo early; sleep 4; echo late"));
+        assert_eq!((rc, out.as_str()), (124, ""));
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    }
+
+    /// The child is gone but what it started still holds the pipe: reading to
+    /// the end would wait on THAT, so the deadline has to cover the read too.
+    #[test]
+    fn a_pipe_held_open_after_the_exit_does_not_outlast_the_deadline() {
+        let t = Instant::now();
+        let (rc, _) = bounded(1, sh("sleep 4 & echo hi"));
+        assert_eq!(rc, 124);
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_short_answer_still_comes_back_whole() {
+        assert_eq!(
+            bounded(5, sh("printf 'a\\tb\\n'; exit 3")),
+            (3, "a\tb\n".into())
+        );
+    }
+
+    #[test]
+    fn a_fetch_note_says_what_came_back_and_why_not() {
+        assert_eq!(fetch_note(7, 0, 2), "7 0 2 ok\n");
+        assert_eq!(fetch_note(7, 124, 0), "7 124 0 timed out\n");
+        assert_eq!(fetch_note(7, 1, 0), "7 1 0 ssh failed\n");
+    }
 
     #[test]
     fn an_ssh_tmux_argv_names_its_host() {

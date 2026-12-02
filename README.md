@@ -1012,6 +1012,17 @@ block carrying the whole workspace listing, Codex staples an
 `<ADDITIONAL_METADATA>` to everything you type. Indexing any of those would put
 every project's file names in every conversation that ever touched it.
 
+**Other hosts' live panes are searched too**, by what each host indexed itself:
+once a minute the indexer asks every host it found for `taimux index-dump` over
+ssh and files the answer under that host's pane ids (`ha:%6`). Their past lists
+stay where they are. Each answer is easily megabytes, and for a long time none
+arrived: the answer was read only once ssh had exited, ssh could not exit with
+more than a pipe's 64 KiB still to write, and the kill at the deadline looked
+exactly like an old host with nothing to say. So each host's last fetch leaves a
+note in `$XDG_RUNTIME_DIR/taimux/index/.<host>.fetch`, as `<when> <ssh status>
+<panes> <why>`: `0 30 ok` is thirty panes searchable, `124 0 timed out` is an
+answer that is not getting through, and `127 0 no taimux on that host` says so.
+
 | variable | default | |
 |---|---|---|
 | `TAIMUX_SEARCH` | `1` | `0` removes `Ctrl-t` and the index entirely |
