@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.26.0](https://github.com/pdecat/taimux/compare/v0.25.0...v0.26.0) (2026-12-02)
+
+
+### Features
+
+* an every-pane stop in the picker, other hosts' panes included ([ec60e10](https://github.com/pdecat/taimux/commit/ec60e105f54504c6e3fc158ee36d7dc5489cdca9))
+
+
+### Bug fixes
+
+* remote content search fetches other hosts' indexes again ([56a5d4f](https://github.com/pdecat/taimux/commit/56a5d4f1becbd955622b3bd5e7cff3d6905465e9))
+
 ## [0.25.0](https://github.com/pdecat/taimux/compare/v0.24.0...v0.25.0) (2026-12-01)
 
 
