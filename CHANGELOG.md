@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.1](https://github.com/pdecat/taimux/compare/v0.27.0...v0.27.1) (2026-12-03)
+
+
+### Bug fixes
+
+* a row from another host brings the title its conversation recorded ([02eac50](https://github.com/pdecat/taimux/commit/02eac508c3f0bbc7b639b6792b26e3f5965baa11))
+
 ## [0.27.0](https://github.com/pdecat/taimux/compare/v0.26.0...v0.27.0) (2026-12-03)
 
 
