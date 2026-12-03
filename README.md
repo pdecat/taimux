@@ -32,7 +32,9 @@ fabricated. Run it yourself with `just demo`.*
 Each row is a tmux pane whose **foreground process is a coding agent**, labelled
 with its `session:window.pane`, then what that session is doing and the task
 summary it publishes as its pane title (or, for a pane that publishes none yet,
-[the title its conversation last recorded](#past-sessions)), and pinned to the right edge the working
+such as a `claude attach` client, [the title its conversation last
+recorded](#past-sessions), looked up on the host the pane is on, so a row from
+another host has it too), and pinned to the right edge the working
 directory (last two components), the agent and the version it is running. The
 summary comes first because it is what you read the list for; everything that only
 says *where* the session is sits behind it, costing it no width, aligned in columns

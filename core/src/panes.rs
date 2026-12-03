@@ -339,8 +339,9 @@ pub fn list_rows(
     captures: &mut HashMap<String, String>,
 ) -> String {
     let fg = crate::proc::foreground_map();
+    let mut recorded = Recorded::default();
     compose(&tmux_panes(), &crate::restarting::held(), |pane| {
-        row_of(pane, &fg, prober, captures)
+        row_of(pane, &fg, prober, captures, &mut |id| recorded.get(id))
     })
 }
 
@@ -348,12 +349,45 @@ pub fn list_rows(
 /// the pane at. None for a pane that is not running an agent, or not there.
 pub fn list_row(id: &str) -> Option<String> {
     let pane = tmux_panes().into_iter().find(|p| p.id == id)?;
+    let mut recorded = Recorded::default();
     row_of(
         &pane,
         &crate::proc::foreground_map(),
         &mut crate::version::Prober::new(),
         &mut HashMap::new(),
+        &mut |id| recorded.get(id),
     )
+}
+
+/// The titles this host's index recorded for its live panes, read the first
+/// time a pane turns out to need one and not at all otherwise.
+#[derive(Default)]
+struct Recorded(Option<HashMap<String, String>>);
+
+impl Recorded {
+    fn get(&mut self, id: &str) -> Option<String> {
+        self.0
+            .get_or_insert_with(crate::index::pane_titles)
+            .get(id)
+            .cloned()
+    }
+}
+
+/// The title a row carries: the pane's own, or, for a pane that publishes none,
+/// the one its conversation recorded.
+///
+/// A `claude attach` client never sets a pane title, and neither has a session
+/// that tmux-resurrect restored and nobody has prompted since. The picker used
+/// to fill those in itself, from its own host's index, which knows only its
+/// own host's panes: every such row from another host came up blank. Filled in
+/// here, on the host that has the pane, it travels in the row.
+fn row_title(title: &str, id: &str, recorded: &mut dyn FnMut(&str) -> Option<String>) -> String {
+    if !title.trim().is_empty() {
+        return title.to_string();
+    }
+    recorded(id)
+        .filter(|t| !t.contains(['\t', '\n']))
+        .unwrap_or_else(|| title.to_string())
 }
 
 /// The list, in tmux's order, a held pane at its held row and every other one as
@@ -405,12 +439,14 @@ fn row_of(
     fg: &[Foreground],
     prober: &mut crate::version::Prober,
     captures: &mut HashMap<String, String>,
+    recorded: &mut dyn FnMut(&str) -> Option<String>,
 ) -> Option<String> {
     let row = agent_row(pane, fg)?;
     let f: Vec<&str> = row.split('\t').collect();
     let (id, target, cwd, agent) = (f[0], f[1], f[2], f[3]);
     let pid: i32 = f[4].parse().unwrap_or(0);
-    let (argv, title) = (f[5], f[6]);
+    let argv = f[5];
+    let title = row_title(f[6], id, recorded);
 
     let screen = match captures.get(id) {
         Some(c) => c.clone(),
@@ -656,6 +692,33 @@ mod tests {
         assert!(row.ends_with("\t✳ J"), "{row}");
         let row = agent_row(&pane("pts/20", "%20", "agy", "_"), &fgs).unwrap();
         assert!(row.ends_with("\t✳"), "{row}");
+    }
+
+    /// A `claude attach` pane publishes no title, and the picker on another host
+    /// cannot look one up: the row has to bring it. The index is asked only for
+    /// a pane with no title of its own.
+    #[test]
+    fn a_pane_with_no_title_brings_the_one_its_conversation_recorded() {
+        let mut asked = Vec::new();
+        let mut recorded = |id: &str| {
+            asked.push(id.to_string());
+            (id == "%47").then(|| "inventorying: http2-access".to_string())
+        };
+        assert_eq!(
+            row_title("", "%47", &mut recorded),
+            "inventorying: http2-access"
+        );
+        assert_eq!(
+            row_title("  ", "%47", &mut recorded),
+            "inventorying: http2-access"
+        );
+        // nothing recorded for it: blank, as before
+        assert_eq!(row_title("", "%48", &mut recorded), "");
+        // a title of its own stands, and nothing is looked up for it
+        assert_eq!(row_title("✳ its own", "%47", &mut recorded), "✳ its own");
+        assert_eq!(asked, ["%47", "%47", "%48"]);
+        // a recorded title that would break the row is not used
+        assert_eq!(row_title("", "%1", &mut |_| Some("a\tb".into())), "");
     }
 
     #[test]
