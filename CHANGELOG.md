@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.27.0](https://github.com/pdecat/taimux/compare/v0.26.0...v0.27.0) (2026-12-03)
+
+
+### Features
+
+* atuin's fork tree, host names, live panes and search in the picker ([ac13c7b](https://github.com/pdecat/taimux/commit/ac13c7bcace901b88ef1148048ac8b5636f34519))
+* list other machines' sessions and hand off whole conversations through atuin ([c8827bb](https://github.com/pdecat/taimux/commit/c8827bb391159927c9c6cd7dfeaab4ccd4ec214d))
+* offer the conversation's own agent in the ctrl-o menu ([854850c](https://github.com/pdecat/taimux/commit/854850c38ba52476ae7b37b1044fcd4b2f8bf90a))
+* read this host's atuin id from `atuin info` ([420bdc1](https://github.com/pdecat/taimux/commit/420bdc18679c44edc2743263263f6030c9df4795))
+* restart --include-current, and never close a pane whose own process is claude ([#21](https://github.com/pdecat/taimux/issues/21)) ([6c635f0](https://github.com/pdecat/taimux/commit/6c635f02dbb4174f563bc5a7bfb7c200d0ef2ae4))
+
+
+### Bug fixes
+
+* a copy here that atuin went on past gives way to atuin's row ([ef58a95](https://github.com/pdecat/taimux/commit/ef58a9569c2a5bdeb23a74a0a31268b60bfc8cf5))
+* a pane parked before its first prompt restarts again ([934e2e6](https://github.com/pdecat/taimux/commit/934e2e66d54302be5a9480c096fb9d2bc504c84c))
+
+
+### Performance
+
+* keep atuin threads' turns and prose, and skip the mise shim ([507250f](https://github.com/pdecat/taimux/commit/507250fe7424f74afb16a29868334ba467635c95))
+
 ## [0.26.0](https://github.com/pdecat/taimux/compare/v0.25.0...v0.26.0) (2026-12-02)
 
 
