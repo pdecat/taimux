@@ -1583,6 +1583,7 @@ times a day, so stale panes are the normal state.
 taimux restart          # print the plan, then ask (dry run with no terminal)
 taimux restart -y       # restart without asking
 taimux restart -n       # print the plan and stop
+taimux restart -n --include-current   # panes already up to date too
 ```
 
 Every confirmation here takes **`Y` as its default**, so `Enter` goes ahead with
@@ -1590,19 +1591,39 @@ the plan it has just printed. Anything that is not `Enter`, `y` or `yes` cancels
 including a read that fails outright, and that is stricter than `[Y/n]` usually
 reads on purpose: see [the note under `F8`](#usage).
 
-Only panes **behind** the installed version, and only **idle** ones unless
-`--include-busy`: the transcript is appended per *completed* message, so
-restarting a working session drops its in-flight turn. A pane is settled when its
-screen shows a plain empty prompt box, no dialog is waiting, nothing is typed but
-unsent, and its transcript has been quiet for 45s. An idle pane with **work still
-in flight** waits for `--include-busy` too, since a shell or a subagent its last
-turn left running is a child of the session and dies with it: the hook line
-reading `bg`, or a turn line ending `· 2 shells still running`, is enough. `taimux
-state <pane>` says so on a line of its own, since the list shows such a pane idle.
+Only panes **behind** the installed version (see `--include-current` below), and
+only **idle** ones unless `--include-busy`: the transcript is appended per
+*completed* message, so restarting a working session drops its in-flight turn. A
+pane is settled when its screen shows a plain empty prompt box, no dialog is
+waiting, nothing is typed but unsent, and its transcript has been quiet for 45s.
+An idle pane with **work still in flight** waits for `--include-busy` too, since
+a shell or a subagent its last turn left running is a child of the session and
+dies with it: the hook line reading `bg`, or a turn line ending `· 2 shells still
+running`, is enough. `taimux state <pane>` says so on a line of its own, since the
+list shows such a pane idle.
 
 The dialog check is **never** skipped, `--include-busy` or not: an `Enter` sent to
 a pane showing a permission prompt picks its highlighted option and approves a
 tool call nobody approved.
+
+A pane with **no shell under claude** is never restarted. The resume command is
+typed into the shell claude leaves behind, so a pane whose own process is claude
+(opened as `tmux new-window 'claude ...'`), or a `sh -c` that exits with it,
+closes the moment claude does and takes the session with it. The plan names such
+a pane with that reason, to be restarted by hand. Should a pane still vanish
+during a run, the run says the session was **not resumed**, prints the command
+that resumes it, and counts it as lost rather than as left alone.
+
+`--include-current` takes panes **already on the installed version** as well,
+for a restart wanted for some other reason: a session reads its environment and
+some settings only when it starts (Claude Code fixes the scratchpad path it hands
+the model, for one, so a changed `CLAUDE_CODE_TMPDIR` reaches a session only
+through a restart). It lifts the version guard and nothing else. Busy panes, work
+in flight, a dialog, an unsent draft and the pane taimux runs in are all still
+left alone with their reasons, a pane showing a background session has its
+worker [respawned](#restarting-a-background-session) as a stale one would, and
+the plan marks such a pane `already current` rather than showing an upgrade.
+Background sessions no pane shows are not included: the flag is about panes.
 
 A restarted session comes back in the **permission mode it is in**, auto, manual,
 plan or accept edits, rather than the one it was launched in. A plain `--resume`

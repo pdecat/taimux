@@ -9,14 +9,22 @@
 //!
 //! 1. **Not this pane.** Restarting the pane taimux is running in would kill
 //!    taimux mid-restart.
-//! 2. **Only a stale version.** A pane already on the installed version has
-//!    nothing to gain from being interrupted.
-//! 3. **Idle**, unless `--include-busy`. A turn in flight is work in progress.
-//! 4. **A conversation that could be identified**, from the ladder in `conv`.
-//! 5. **No dialog on screen**, ever, even with `--include-busy`: a half-answered
+//! 2. **A pane that outlives claude.** The resume command is typed into the
+//!    shell claude leaves behind. A pane whose own process IS claude (a window
+//!    opened as `tmux new-window 'claude ...'`), or a `sh -c` that exits with it,
+//!    has no such shell: the pane closes the moment claude goes, and the session
+//!    with it. Such a pane is refused, to be restarted by hand.
+//! 3. **Only a stale version**, unless `--include-current`. A pane already on
+//!    the installed version has nothing to gain from being interrupted, as far as
+//!    the version goes. The flag is for a restart wanted for another reason, a
+//!    changed environment or setting that only a new process picks up, and it
+//!    lifts this guard alone: every other one below still applies.
+//! 4. **Idle**, unless `--include-busy`. A turn in flight is work in progress.
+//! 5. **A conversation that could be identified**, from the ladder in `conv`.
+//! 6. **No dialog on screen**, ever, even with `--include-busy`: a half-answered
 //!    permission prompt is the one state where a Ctrl-C means something else.
-//! 6. **No unsent draft, and a settled transcript**, unless `--include-busy`.
-//! 7. **No transcript claimed twice.** Resuming one conversation into two panes
+//! 7. **No unsent draft, and a settled transcript**, unless `--include-busy`.
+//! 8. **No transcript claimed twice.** Resuming one conversation into two panes
 //!    is the same mistake on a restart as on a restore.
 //!
 //! A pane showing a **background session** goes through the same guards, read
@@ -317,6 +325,10 @@ pub struct Planned {
     /// again, for a pane that only shows one. Two panes showing the same one
     /// both carry it, and it is respawned once.
     pub respawn: Option<String>,
+    /// Where the session runs and which transcript it is on, for the line that
+    /// has to say how to resume it by hand when the restart could not.
+    pub cwd: String,
+    pub transcript: String,
 }
 
 /// A background session no pane shows, which the plan will respawn.
@@ -343,6 +355,9 @@ pub struct Plan {
 
 pub struct Opts {
     pub include_busy: bool,
+    /// Also restart panes already on the installed version (`--include-current`).
+    /// Lifts the version guard and nothing else.
+    pub include_current: bool,
     pub only_panes: Vec<String>,
     pub force_transcript: Option<String>,
     pub self_pane: String,
@@ -382,6 +397,12 @@ pub trait Env {
     /// None by default, and for every fixture that predates it.
     fn background(&self) -> Vec<BgSession> {
         Vec::new()
+    }
+    /// The pane's own process, `#{pane_pid}`, and its argv: what is left in the
+    /// pane once claude exits. `None` by default, and for every fixture that
+    /// predates it, which reads as a shell that outlives claude.
+    fn pane_process(&self, _pane: &str) -> Option<(i32, Vec<String>)> {
+        None
     }
     fn version_of_pid(&self, pid: i32) -> Option<String>;
     fn cwd_of(&self, pid: i32) -> Option<String>;
@@ -511,7 +532,7 @@ pub fn plan(
             None => ver,
         };
 
-        if ver == newver {
+        if ver == newver && !o.include_current {
             continue; // nothing to gain from interrupting it
         }
         if id == o.self_pane {
@@ -520,6 +541,12 @@ pub fn plan(
                 id, tgt, ver
             ));
             continue;
+        }
+        if let Some((ppid, pargv)) = e.pane_process(id) {
+            if let Err(why) = pane_outlives_claude(pid, ppid, &pargv) {
+                p.skipped.push(format!("{} {}  {}, {}", id, tgt, ver, why));
+                continue;
+            }
         }
 
         let mut screen = e.capture(id);
@@ -590,14 +617,25 @@ pub fn plan(
                 pid,
                 cmd: format!("command claude attach {}", a.id),
                 title: title.to_string(),
-                via: format!(
-                    "{} -> {}, background session {}, {}",
-                    ver,
-                    newver,
-                    a.id,
-                    st.as_str()
-                ),
+                via: if ver == newver {
+                    format!(
+                        "{}, already current, background session {}, {}",
+                        ver,
+                        a.id,
+                        st.as_str()
+                    )
+                } else {
+                    format!(
+                        "{} -> {}, background session {}, {}",
+                        ver,
+                        newver,
+                        a.id,
+                        st.as_str()
+                    )
+                },
                 respawn: Some(a.id.clone()),
+                cwd: e.cwd_of(pid).unwrap_or_else(|| cwd.to_string()),
+                transcript: a.transcript.clone().unwrap_or_default(),
             });
             continue;
         }
@@ -650,7 +688,13 @@ pub fn plan(
             pid,
             cmd,
             title: title.to_string(),
-            via: format!("{} -> {}, {}, {}", ver, newver, via, st.as_str()),
+            cwd: ccwd.clone(),
+            transcript: transcript.clone(),
+            via: if ver == newver {
+                format!("{}, already current, {}, {}", ver, via, st.as_str())
+            } else {
+                format!("{} -> {}, {}, {}", ver, newver, via, st.as_str())
+            },
             respawn: None,
         });
     }
@@ -806,37 +850,190 @@ pub fn render(p: &Plan) -> String {
     s
 }
 
+/// Does the pane outlive its claude? A restart types the resume command into the
+/// shell claude leaves behind, so a pane with no such shell closes the moment
+/// claude exits (or sits dead, under `remain-on-exit`), and the session is gone
+/// with nothing left to type into. Found the hard way: three sessions were lost
+/// to a run that then reported them `did not exit, left alone`.
+///
+/// Two shapes: claude IS the pane's process (`tmux new-window 'claude ...'`, or
+/// a `bash -c` that exec'd its one command), and a shell started to run a
+/// command, `sh -c ...`, which exits as soon as that command does.
+pub fn pane_outlives_claude(
+    claude_pid: i32,
+    pane_pid: i32,
+    pane_argv: &[String],
+) -> Result<(), String> {
+    if pane_pid == claude_pid {
+        return Err(
+            "claude is the pane's own process, restarting would close the pane: restart it by hand"
+                .to_string(),
+        );
+    }
+    if let Some(shell) = command_shell(pane_argv) {
+        return Err(format!(
+            "the pane runs `{} -c`, which exits with claude and would close the pane: restart it by hand",
+            shell
+        ));
+    }
+    Ok(())
+}
+
+/// The shell's name when this argv is a shell running a command string (`-c`,
+/// alone or in a cluster such as `-lc`), which exits when the command does.
+/// A login or interactive shell (`-bash`, `bash`, `zsh -l`) is not one.
+fn command_shell(argv: &[String]) -> Option<String> {
+    let arg0 = argv.first()?;
+    let base = arg0
+        .rsplit('/')
+        .next()
+        .unwrap_or(arg0)
+        .trim_start_matches('-');
+    if !matches!(base, "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish") {
+        return None;
+    }
+    argv[1..]
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
+        .then(|| base.to_string())
+}
+
+/// What became of one pane a restart acted on.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The old session exited and the resume command was typed.
+    Typed,
+    /// The old session never exited, so nothing was typed and it runs on.
+    StillRunning,
+    /// The old session exited and its pane went with it (`dead` when
+    /// `remain-on-exit` keeps it as a dead pane): nothing could be typed, so the
+    /// session is NOT resumed.
+    PaneGone { dead: bool },
+    /// The old session exited and the pane is there, but typing failed.
+    TypeFailed,
+}
+
+/// The few things a restart does to the outside world, so the sequence can be
+/// driven against a fake as well as against tmux.
+pub trait Driver {
+    fn send_keys(&self, pane: &str, keys: &[&str]) -> bool;
+    fn alive(&self, pid: i32) -> bool;
+    /// `None` when the pane no longer exists, else whether it is a dead pane.
+    fn pane_dead(&self, pane: &str) -> Option<bool>;
+    fn sleep_ms(&self, ms: u64);
+}
+
+/// tmux and `/proc`, for real.
+pub struct LiveDriver;
+
+impl Driver for LiveDriver {
+    fn send_keys(&self, pane: &str, keys: &[&str]) -> bool {
+        let mut args = vec!["send-keys", "-t", pane];
+        args.extend_from_slice(keys);
+        tmux::run(&args)
+    }
+    fn alive(&self, pid: i32) -> bool {
+        alive(pid)
+    }
+    fn pane_dead(&self, pane: &str) -> Option<bool> {
+        tmux::ask(&["display-message", "-p", "-t", pane, "#{pane_dead}"]).map(|d| d.trim() == "1")
+    }
+    fn sleep_ms(&self, ms: u64) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+}
+
 /// Interrupt a session, wait for it to go, and type its replacement.
 ///
 /// Two Ctrl-Cs, because the first one arms claude's "press again to exit" and the
 /// second takes it. `/exit` after six waits is for a session that ignores both,
 /// and thirty waits (twelve seconds) is where it gives up rather than typing a
 /// command into a pane that still has a session in it.
-pub fn restart_pane(pane: &str, pid: i32, cmd: &str) -> bool {
-    use std::thread::sleep;
-    use std::time::Duration;
+pub fn restart_pane(pane: &str, pid: i32, cmd: &str) -> Outcome {
+    restart_pane_with(&LiveDriver, pane, pid, cmd)
+}
 
-    tmux::run(&["send-keys", "-t", pane, "C-c"]);
-    sleep(Duration::from_millis(300));
-    tmux::run(&["send-keys", "-t", pane, "C-c"]);
+/// `restart_pane` against any driver. Once the old session is gone the pane is
+/// looked at BEFORE anything is typed: a pane that closed with it, or died with
+/// it, is reported as such rather than as a session left running, which is what
+/// a failed `send-keys` used to be read as.
+pub fn restart_pane_with(d: &dyn Driver, pane: &str, pid: i32, cmd: &str) -> Outcome {
+    d.send_keys(pane, &["C-c"]);
+    d.sleep_ms(300);
+    d.send_keys(pane, &["C-c"]);
 
     let mut waited = 0;
     let mut sent_exit = false;
-    while alive(pid) {
-        sleep(Duration::from_millis(400));
+    while d.alive(pid) {
+        d.sleep_ms(400);
         waited += 1;
         if waited >= 6 && !sent_exit {
-            tmux::run(&["send-keys", "-t", pane, "/exit", "Enter"]);
+            d.send_keys(pane, &["/exit", "Enter"]);
             sent_exit = true;
         }
         if waited >= 30 {
-            return false;
+            return Outcome::StillRunning;
         }
     }
-    sleep(Duration::from_millis(500));
-    tmux::run(&["send-keys", "-t", pane, "C-c"]);
-    sleep(Duration::from_millis(200));
-    tmux::run(&["send-keys", "-t", pane, cmd, "Enter"])
+    d.sleep_ms(500);
+    match d.pane_dead(pane) {
+        None => return Outcome::PaneGone { dead: false },
+        Some(true) => return Outcome::PaneGone { dead: true },
+        Some(false) => {}
+    }
+    d.send_keys(pane, &["C-c"]);
+    d.sleep_ms(200);
+    if d.send_keys(pane, &[cmd, "Enter"]) {
+        return Outcome::Typed;
+    }
+    // The pane can still go between the look and the keys.
+    match d.pane_dead(pane) {
+        None => Outcome::PaneGone { dead: false },
+        Some(true) => Outcome::PaneGone { dead: true },
+        Some(false) => Outcome::TypeFailed,
+    }
+}
+
+/// The session id a transcript path names, its file stem.
+fn session_of(transcript: &str) -> String {
+    std::path::Path::new(transcript)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| transcript.to_string())
+}
+
+/// What the run prints for a pane that went with its session, which has to say
+/// plainly that the session was NOT resumed and how to resume it by hand.
+pub fn lost_line(g: &Planned, dead: bool) -> String {
+    let how = if dead {
+        format!(
+            "pane {} died when claude exited (remain-on-exit keeps it dead)",
+            g.pane
+        )
+    } else {
+        format!("pane {} closed when claude exited", g.pane)
+    };
+    format!(
+        "{}, session {} NOT resumed: resume it with `{}` in {}",
+        how,
+        session_of(&g.transcript),
+        g.cmd,
+        g.cwd
+    )
+}
+
+/// The last line of a run. Lost sessions get a count of their own, so the
+/// summary can never fold a session that is gone into the ones left running.
+pub fn summary(ok: usize, bad: usize, lost: usize) -> String {
+    if lost == 0 {
+        format!("{} restarted, {} needing a look", ok, bad)
+    } else {
+        format!(
+            "{} restarted, {} needing a look, {} LOST (pane closed, session not resumed, see above)",
+            ok, bad, lost
+        )
+    }
 }
 
 /// Ask agent view's supervisor to put a background session on the version it
@@ -983,6 +1180,13 @@ impl Env for Live {
                 }
             })
             .collect()
+    }
+    fn pane_process(&self, pane: &str) -> Option<(i32, Vec<String>)> {
+        let pid: i32 = tmux::ask(&["display-message", "-p", "-t", pane, "#{pane_pid}"])?
+            .trim()
+            .parse()
+            .ok()?;
+        Some((pid, conv::argv_of(pid)))
     }
     fn version_of_pid(&self, pid: i32) -> Option<String> {
         version_of_pid(pid, &self.versions_dir)
@@ -1513,6 +1717,8 @@ mod plan_tests {
         away: HashMap<i32, (String, String, Option<String>)>,
         /// every background session running, as the files list them
         bgs: Vec<BgSession>,
+        /// pane -> its own process, `#{pane_pid}`, and that process's argv
+        pane_procs: HashMap<String, (i32, Vec<String>)>,
         transcript: String,
         now: i64,
     }
@@ -1547,6 +1753,9 @@ mod plan_tests {
         }
         fn background(&self) -> Vec<BgSession> {
             self.bgs.clone()
+        }
+        fn pane_process(&self, pane: &str) -> Option<(i32, Vec<String>)> {
+            self.pane_procs.get(pane).cloned()
         }
         fn version_of_pid(&self, pid: i32) -> Option<String> {
             self.vers.get(&pid).cloned()
@@ -1592,6 +1801,7 @@ mod plan_tests {
             own: HashMap::new(),
             away: HashMap::new(),
             bgs: Vec::new(),
+            pane_procs: HashMap::new(),
             transcript: r#"{"type":"user","timestamp":"2020-01-01T00:00:00Z"}"#.to_string(),
             now: 1788312225,
         }
@@ -1600,6 +1810,7 @@ mod plan_tests {
     fn opts() -> Opts {
         Opts {
             include_busy: false,
+            include_current: false,
             only_panes: Vec::new(),
             force_transcript: None,
             self_pane: String::new(),
@@ -2224,6 +2435,304 @@ mod plan_tests {
         let p = plan_of(&fake(), &o);
         assert!(p.go.is_empty());
         assert!(p.skipped.is_empty()); // %1 was not considered at all
+    }
+
+    /// --include-current takes a pane already on the installed version too, for a
+    /// restart wanted for some other reason, and says in the plan that it is
+    /// current rather than pretending to an upgrade.
+    #[test]
+    fn include_current_also_plans_a_pane_already_on_the_installed_version() {
+        let mut e = fake();
+        e.resolved
+            .insert("%2".into(), Ok("/t/b.jsonl\tpane map".to_string()));
+        assert_eq!(plan_of(&e, &opts()).go.len(), 1);
+
+        let mut o = opts();
+        o.include_current = true;
+        let p = plan_of(&e, &o);
+        assert_eq!(p.go.len(), 2, "{:?}", p.skipped);
+        assert_eq!(p.go[0].via, "2.1.100 -> 2.1.258, pane map, idle");
+        assert_eq!(p.go[1].pane, "%2");
+        assert_eq!(p.go[1].cmd, "command claude --resume /t/b.jsonl");
+        assert_eq!(p.go[1].via, "2.1.258, already current, pane map, idle");
+        assert!(p.skipped.is_empty());
+    }
+
+    /// It lifts the version guard and nothing else: a busy current pane, one
+    /// with a dialog up and the pane taimux runs in are all still left alone,
+    /// each with its reason, and a pane showing a background session goes the
+    /// way it would if it were behind, its worker respawned.
+    #[test]
+    fn include_current_keeps_every_other_guard() {
+        let mut o = opts();
+        o.include_current = true;
+
+        let mut e = fake();
+        e.resolved
+            .insert("%2".into(), Ok("/t/b.jsonl\tpane map".to_string()));
+        e.screens
+            .insert("%2".into(), "Twisting… (35s · ↓ 1.6k tokens)\n❯ \n".into());
+        let p = plan_of(&e, &o);
+        assert_eq!(p.go.len(), 1);
+        assert!(
+            p.skipped
+                .iter()
+                .any(|s| s.starts_with("%2") && s.contains("rerun when idle, or --include-busy")),
+            "{:?}",
+            p.skipped
+        );
+
+        let mut e = fake();
+        e.resolved
+            .insert("%2".into(), Ok("/t/b.jsonl\tpane map".to_string()));
+        e.screens
+            .insert("%2".into(), "output\n\nDo you want to proceed?\n".into());
+        let mut ob = opts();
+        ob.include_current = true;
+        ob.include_busy = true; // the dialog check is never skipped
+        let p = plan_of(&e, &ob);
+        assert!(p.go.iter().all(|g| g.pane != "%2"), "{:?}", p.skipped);
+        assert!(
+            p.skipped
+                .iter()
+                .any(|s| s.starts_with("%2") && s.contains("a dialog is waiting for an answer")),
+            "{:?}",
+            p.skipped
+        );
+
+        let mut e = fake();
+        e.resolved
+            .insert("%2".into(), Ok("/t/b.jsonl\tpane map".to_string()));
+        let mut os = opts();
+        os.include_current = true;
+        os.self_pane = "%2".into();
+        let p = plan_of(&e, &os);
+        assert_eq!(p.go.len(), 1);
+        assert!(
+            p.skipped
+                .iter()
+                .any(|s| s.starts_with("%2") && s.contains("this pane: restart it by hand")),
+            "{:?}",
+            p.skipped
+        );
+
+        let mut e = fake();
+        e.away
+            .insert(22, ("880ae832".into(), "2.1.258".into(), None));
+        assert!(plan_of(&e, &opts()).go.iter().all(|g| g.pane != "%2"));
+        let p = plan_of(&e, &o);
+        let g =
+            p.go.iter()
+                .find(|g| g.pane == "%2")
+                .unwrap_or_else(|| panic!("%2 not planned: {:?}", p.skipped));
+        assert_eq!(g.respawn.as_deref(), Some("880ae832"));
+        assert_eq!(g.cmd, "command claude attach 880ae832");
+        assert_eq!(
+            g.via,
+            "2.1.258, already current, background session 880ae832, idle"
+        );
+    }
+
+    fn argv(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A pane whose own process is claude has no shell to type the resume
+    /// command into: the pane closes the moment claude exits. Refused, current
+    /// version or not, with the reason on the line.
+    #[test]
+    fn a_pane_whose_own_process_is_claude_is_never_restarted() {
+        let mut e = fake();
+        e.pane_procs
+            .insert("%1".into(), (11, argv(&["claude", "--resume", "x"])));
+        let p = plan_of(&e, &opts());
+        assert!(p.go.is_empty(), "{:?}", p.skipped);
+        assert_eq!(
+            p.skipped,
+            vec![
+                "%1 w:1.1  2.1.100, claude is the pane's own process, restarting would close the pane: restart it by hand"
+            ]
+        );
+
+        let mut o = opts();
+        o.include_current = true;
+        o.include_busy = true; // not a busy-ness question either
+        e.resolved
+            .insert("%2".into(), Ok("/t/b.jsonl\tpane map".to_string()));
+        e.pane_procs.insert("%2".into(), (22, argv(&["claude"])));
+        let p = plan_of(&e, &o);
+        assert!(p.go.is_empty(), "{:?}", p.skipped);
+        assert_eq!(p.skipped.len(), 2);
+        assert!(p.skipped[1].starts_with("%2 w:2.1  2.1.258, claude is the pane's own process"));
+    }
+
+    /// The same for a shell that was only started to run claude: `sh -c` exits
+    /// with its command and takes the pane along. A login or interactive shell
+    /// stays, and its pane is planned as before.
+    #[test]
+    fn a_pane_run_by_a_command_shell_is_never_restarted() {
+        let mut e = fake();
+        e.pane_procs.insert(
+            "%1".into(),
+            (
+                500,
+                argv(&["/bin/bash", "-lc", "cd /w && claude --resume x"]),
+            ),
+        );
+        let p = plan_of(&e, &opts());
+        assert!(p.go.is_empty());
+        assert!(
+            p.skipped[0].ends_with(
+                "the pane runs `bash -c`, which exits with claude and would close the pane: restart it by hand"
+            ),
+            "{:?}",
+            p.skipped
+        );
+
+        for login in [&["-bash"][..], &["/usr/bin/zsh", "-l"][..], &["fish"][..]] {
+            let mut e = fake();
+            e.pane_procs.insert("%1".into(), (500, argv(login)));
+            let p = plan_of(&e, &opts());
+            assert_eq!(p.go.len(), 1, "{:?}: {:?}", login, p.skipped);
+        }
+    }
+
+    #[test]
+    fn command_shells_are_told_from_shells_that_stay() {
+        assert_eq!(
+            command_shell(&argv(&["sh", "-c", "claude"])),
+            Some("sh".into())
+        );
+        assert_eq!(
+            command_shell(&argv(&["/bin/bash", "-ic", "x"])),
+            Some("bash".into())
+        );
+        assert_eq!(
+            command_shell(&argv(&["-zsh", "-c", "x"])),
+            Some("zsh".into())
+        );
+        assert_eq!(command_shell(&argv(&["-bash"])), None);
+        assert_eq!(command_shell(&argv(&["bash", "--rcfile", "x"])), None);
+        assert_eq!(command_shell(&argv(&["bash", "--", "-c"])), None);
+        assert_eq!(command_shell(&argv(&["python3", "-c", "x"])), None);
+        assert_eq!(command_shell(&[]), None);
+    }
+
+    /// A tmux and a /proc to drive `restart_pane_with` against: the session dies
+    /// after `polls` looks, and the pane is then in `after` (None: gone).
+    struct FakeDriver {
+        polls: std::cell::Cell<usize>,
+        after: Option<bool>,
+        typing_works: bool,
+        sent: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl Driver for FakeDriver {
+        fn send_keys(&self, _pane: &str, keys: &[&str]) -> bool {
+            self.sent.borrow_mut().push(keys.join(" "));
+            self.after == Some(false) && self.typing_works
+        }
+        fn alive(&self, _pid: i32) -> bool {
+            let n = self.polls.get();
+            if n == 0 {
+                return false;
+            }
+            self.polls.set(n - 1);
+            true
+        }
+        fn pane_dead(&self, _pane: &str) -> Option<bool> {
+            self.after
+        }
+        fn sleep_ms(&self, _ms: u64) {}
+    }
+
+    fn driver(polls: usize, after: Option<bool>) -> FakeDriver {
+        FakeDriver {
+            polls: std::cell::Cell::new(polls),
+            after,
+            typing_works: true,
+            sent: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn a_pane_that_stays_gets_the_resume_command() {
+        let d = driver(2, Some(false));
+        assert_eq!(
+            restart_pane_with(&d, "%1", 11, "command claude --resume /t/a.jsonl"),
+            Outcome::Typed
+        );
+        assert_eq!(
+            d.sent.borrow().last().map(String::as_str),
+            Some("command claude --resume /t/a.jsonl Enter")
+        );
+    }
+
+    /// The bug this guards: the pane closed with claude, `send-keys` failed with
+    /// `can't find pane`, and the run said `did not exit, left alone` about a
+    /// session that was gone. Now the pane is looked at first, nothing is typed,
+    /// and the outcome says the session went with its pane.
+    #[test]
+    fn a_pane_that_closed_with_claude_is_reported_lost_not_left_alone() {
+        let d = driver(2, None);
+        assert_eq!(
+            restart_pane_with(&d, "%152", 22, "command claude --resume /t/b.jsonl"),
+            Outcome::PaneGone { dead: false }
+        );
+        assert!(d.sent.borrow().iter().all(|k| !k.contains("--resume")));
+
+        let d = driver(2, Some(true));
+        assert_eq!(
+            restart_pane_with(&d, "%152", 22, "x"),
+            Outcome::PaneGone { dead: true }
+        );
+    }
+
+    #[test]
+    fn a_session_that_never_exits_is_still_running() {
+        let d = driver(1000, Some(false));
+        assert_eq!(restart_pane_with(&d, "%1", 11, "x"), Outcome::StillRunning);
+        let sent = d.sent.borrow();
+        assert_eq!(
+            sent.iter().filter(|k| k.as_str() == "/exit Enter").count(),
+            1
+        );
+        assert!(sent.iter().all(|k| k.as_str() != "x Enter"));
+    }
+
+    #[test]
+    fn typing_that_fails_in_a_pane_still_there_is_its_own_outcome() {
+        let mut d = driver(0, Some(false));
+        d.typing_works = false;
+        assert_eq!(restart_pane_with(&d, "%1", 11, "x"), Outcome::TypeFailed);
+    }
+
+    #[test]
+    fn a_lost_session_is_named_with_the_way_back_and_counted_apart() {
+        let g = Planned {
+            pane: "%152".into(),
+            target: "w:24.1".into(),
+            pid: 22,
+            cmd: "command claude --permission-mode auto --resume /t/6ee3107d.jsonl".into(),
+            title: "t".into(),
+            via: "v".into(),
+            respawn: None,
+            cwd: "/w/proj".into(),
+            transcript: "/t/6ee3107d.jsonl".into(),
+        };
+        assert_eq!(
+            lost_line(&g, false),
+            "pane %152 closed when claude exited, session 6ee3107d NOT resumed: resume it with \
+             `command claude --permission-mode auto --resume /t/6ee3107d.jsonl` in /w/proj"
+        );
+        assert!(
+            lost_line(&g, true).starts_with("pane %152 died when claude exited (remain-on-exit")
+        );
+        assert_eq!(summary(3, 1, 0), "3 restarted, 1 needing a look");
+        assert_eq!(
+            summary(3, 1, 2),
+            "3 restarted, 1 needing a look, 2 LOST (pane closed, session not resumed, see above)"
+        );
     }
 
     #[test]
