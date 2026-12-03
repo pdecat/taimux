@@ -593,8 +593,16 @@ fn registered_cmd(settings_json: &[u8], fallback: &str) -> String {
 
 /// Is a program on PATH? Our own, so the check costs no fork.
 fn which(name: &str) -> Option<PathBuf> {
+    which_in(name, &std::env::var("PATH").unwrap_or_default())
+}
+
+/// `which` against a PATH given rather than read, so its test can point it at a
+/// directory of its own. Pointing the process's PATH there instead broke every
+/// test running alongside that started a program by name: the spawn found
+/// nothing, and `remote`'s tests failed at random with 255.
+fn which_in(name: &str, path: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    for d in std::env::var("PATH").unwrap_or_default().split(':') {
+    for d in path.split(':') {
         if d.is_empty() {
             continue;
         }
@@ -620,14 +628,15 @@ mod which_tests {
     fn an_executable_on_path_is_found_and_a_plain_file_is_not() {
         assert!(which("sh").is_some());
         assert!(which("no-such-program-anywhere").is_none());
+        use std::os::unix::fs::PermissionsExt;
         let d = std::env::temp_dir().join(format!("jmwhich{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("notexec"), "x").unwrap();
-        let _g = taimux_core::env::ENV_LOCK.lock().unwrap();
-        let old = std::env::var("PATH").unwrap_or_default();
-        std::env::set_var("PATH", d.to_string_lossy().as_ref());
-        assert!(which("notexec").is_none());
-        std::env::set_var("PATH", old);
+        std::fs::write(d.join("isexec"), "x").unwrap();
+        std::fs::set_permissions(d.join("isexec"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("/no-such-dir::{}", d.display());
+        assert!(which_in("notexec", &path).is_none());
+        assert_eq!(which_in("isexec", &path), Some(d.join("isexec")));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

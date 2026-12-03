@@ -1023,10 +1023,13 @@ mod tests {
         // the child was signalled rather than exiting, and `try_wait` errored.
         // None of them is what this test is about, and all three come back
         // IMMEDIATELY, where the path under test cannot return before its
-        // deadline. Under the fork pressure of the whole suite running in
-        // parallel that happens about once in twelve runs; alone, never in
-        // sixty. Conflating them in production is right (a failed ssh really is
-        // "unreachable"), so the telling apart belongs here.
+        // deadline. It happened about once in twelve runs of the whole suite
+        // and never in sixty of this one alone, which read as fork pressure.
+        // It was a failed spawn: `install`'s `which` test pointed the process's
+        // PATH at a temp dir, so `sleep` was not found. That test no longer
+        // touches PATH, and this stays as a guard against a fork genuinely
+        // refused. Conflating them in production is right (a failed ssh really
+        // is "unreachable"), so the telling apart belongs here.
         if rc == 255 && started.elapsed() < Duration::from_millis(500) {
             eprintln!(
                 "no child was spawned to wedge, skipping: rc={} in {:?}",
@@ -1056,11 +1059,11 @@ mod tests {
     /// The same conflation the test above steps around, met from the other side.
     /// There a spawn failure could be told apart by the clock, since the path
     /// under test cannot return before its deadline; here the child is a `printf`
-    /// that returns at once either way, so the only thing left is that a fork
-    /// this machine refused is **transient**. It was refused for want of a slot
-    /// under the suite's own parallelism, not because anything about the child is
-    /// wrong, so it is worth simply asking again: five tries 50ms apart against a
-    /// failure rate the neighbour measures at about one run in twelve.
+    /// that returns at once either way, so the only thing left is that a failed
+    /// spawn is **transient**: nothing about the child is wrong, so it is worth
+    /// simply asking again, five tries 50ms apart. The failures this was written
+    /// for were the PATH swap the neighbour describes, now gone, so this is a
+    /// guard against a fork genuinely refused rather than an everyday retry.
     ///
     /// Not fixed in `bounded` itself. Answering 255 for a child that never
     /// started is right for its caller, where a failed ssh and an unreachable
