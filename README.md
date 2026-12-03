@@ -239,7 +239,11 @@ does:
   pane whose conversation was backgrounded from under it, which Claude Code
   2.1.286 left behind as a client: its own file stops at whatever it said at that
   moment (one read `busy` for 41 hours at an idle prompt), and its transcript
-  ends with a `continued-in` record naming the session it went to. That pane is
+  ends with a `continued-in` record naming the session it went to. Parking it
+  with `←` also writes the job into the client's own file as `parkedJobId`,
+  which is what gives away a session parked before its first prompt: it has no
+  transcript to carry a `continued-in`, and its file goes on naming that empty
+  conversation as its own (2.1.332). That pane is
   agent view's client from then on, and `←` can attach it to any other
   background session, which nothing on disk records. The screen does: the name
   Claude Code draws on the rule above the prompt box is that of the session

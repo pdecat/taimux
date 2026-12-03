@@ -133,6 +133,7 @@ struct Fields {
     job_id: Option<String>,
     kind: Option<String>,
     name: Option<String>,
+    parked_job: Option<String>,
 }
 
 /// Top-level fields only: a session file also lists, nested, the conversations
@@ -150,6 +151,7 @@ fn fields(obj: &str) -> Fields {
         job_id: json::scan(&t, "jobId"),
         kind: json::scan(&t, "kind"),
         name: json::scan(&t, "name"),
+        parked_job: json::scan(&t, "parkedJobId"),
     }
 }
 
@@ -240,16 +242,23 @@ fn read_in(
     if let Some(id) = crate::conv::attach_id(&argv()) {
         return attached_to(&id, dir, Via::Attached);
     }
-    match std::fs::read_to_string(dir.join(format!("{}.json", pid))) {
-        Ok(text) => match judge(fields(&text), pid, started(pid).as_deref(), Via::OwnFile) {
-            Verdict::Own(o) => match moved_to(&o) {
-                Some(next) => away(&next, dir, screen),
-                None => Some(o),
-            },
-            Verdict::Stale => None,
-            Verdict::Unfamiliar => cli(pid),
+    let Ok(text) = std::fs::read_to_string(dir.join(format!("{}.json", pid))) else {
+        return None;
+    };
+    let f = fields(&text);
+    // `←` writes the job it parked the conversation as into the client's file,
+    // and that alone says the process is agent view's client now. The
+    // `continued-in` record says so too, but only for a conversation that had a
+    // transcript to write it in: a session parked before its first prompt has
+    // none, and its file then went on naming that empty conversation as its own.
+    let parked = f.parked_job.clone().filter(|j| !j.is_empty());
+    match judge(f, pid, started(pid).as_deref(), Via::OwnFile) {
+        Verdict::Own(o) => match moved_to(&o).or(parked) {
+            Some(next) => away(&next, dir, screen),
+            None => Some(o),
         },
-        Err(_) => None,
+        Verdict::Stale => None,
+        Verdict::Unfamiliar => cli(pid),
     }
 }
 
@@ -909,6 +918,65 @@ mod tests {
                 &shows("──── billing: accounts ─\n❯ \n"),
                 &no_cli
             ),
+            None
+        );
+
+        let _ = worker.kill();
+        let _ = worker.wait();
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The pane that motivated reading `parkedJobId` (poulpy, 2.1.332): a
+    /// `claude` parked with `←` before its first prompt, so its conversation
+    /// has no transcript and no `continued-in` to find, then attached to another
+    /// background session. Its file named that empty conversation as its own,
+    /// which `restart` could neither resume nor see past, and refused the pane.
+    #[test]
+    fn a_pane_parked_before_its_first_prompt_reads_the_session_on_its_screen() {
+        let _guard = crate::env::ENV_LOCK.lock().unwrap();
+        let root = tmp("parked");
+        std::env::set_var("CLAUDE_CONFIG_DIR", &root);
+        let dir = root.join("sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pid, start) = me();
+        let client = |parked: &str| {
+            file(pid, &start, "idle", None).replace(
+                "\"kind\":\"interactive\"",
+                &format!("\"kind\":\"interactive\",\"parkedJobId\":{parked}"),
+            )
+        };
+
+        let mut worker = Command::new("sleep").arg("30").spawn().unwrap();
+        let wpid = worker.id() as i32;
+        let wstart = started(wpid).unwrap();
+        let bg = file(wpid, &wstart, "idle", None)
+            .replace("8a011e50-0f0d-437c-86e0-3a7b7abca2d3", "594a69fd-7182")
+            .replace(
+                "\"kind\":\"interactive\"",
+                "\"kind\":\"bg\",\"jobId\":\"594a69fd\",\"name\":\"shelly: pairing\"",
+            );
+        std::fs::write(dir.join(format!("{wpid}.json")), bg).unwrap();
+        let shows = || "x\n──── shelly: pairing ─\n❯ \n".to_string();
+
+        // never parked: its own word stands, whatever the screen draws
+        std::fs::write(dir.join(format!("{pid}.json")), client("null")).unwrap();
+        assert_eq!(
+            read_in(&dir, pid, &Vec::new, &shows, &no_cli).unwrap().via,
+            Via::OwnFile
+        );
+
+        // parked as a job that is gone: the session on its screen
+        std::fs::write(dir.join(format!("{pid}.json")), client("\"71bc6c3b\"")).unwrap();
+        let o = read_in(&dir, pid, &Vec::new, &shows, &no_cli).expect("the session on screen");
+        assert_eq!(
+            (o.via, o.pid, o.job.as_str()),
+            (Via::Shown, wpid, "594a69fd")
+        );
+        // …and with nothing on screen to go on, no answer rather than the
+        // empty conversation it parked
+        assert_eq!(
+            read_in(&dir, pid, &Vec::new, &|| "────\n❯ \n".to_string(), &no_cli),
             None
         );
 
