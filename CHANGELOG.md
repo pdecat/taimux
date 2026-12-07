@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.2](https://github.com/pdecat/taimux/compare/v0.27.1...v0.27.2) (2026-12-07)
+
+
+### Bug fixes
+
+* a remote jump moves the client in the ssh pane, not the host's own ([ffbe912](https://github.com/pdecat/taimux/commit/ffbe912999ef766e1f2ce154afcb2cf29099331e))
+
 ## [0.27.1](https://github.com/pdecat/taimux/compare/v0.27.0...v0.27.1) (2026-12-03)
 
 
