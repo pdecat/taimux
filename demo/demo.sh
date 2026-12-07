@@ -210,6 +210,10 @@ export PATH="$RBIN:\$PATH"
 # demo showed a remote row matching a word only a local session had said.
 export XDG_RUNTIME_DIR="$DEMO_DIR/run-remote"
 export CLAUDE_CONFIG_DIR="$DEMO_DIR/claude-remote"
+# What sshd tells everything behind one connection, and the same for every call
+# here, as it is for calls that share a ControlMaster: it is how the jump picks
+# out the client in the ssh pane from any other client of that server.
+export SSH_CONNECTION="192.0.2.1 50000 192.0.2.2 22"
 [ \$# -gt 0 ] || exit 0
 # Deliberately NOT exec. Real ssh stays resident for the life of the session, so
 # the pane's foreground argv keeps naming it, and that argv is the only thing

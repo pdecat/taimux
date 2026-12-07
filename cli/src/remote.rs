@@ -71,6 +71,35 @@ const INDEX_DUMP_CMD: &str = "index-dump";
 /// nothing else changes.
 const LIST_CMD: &str = "list --since --background --panes";
 
+/// The far side's tmux client that sits in OUR ssh pane, as a shell snippet
+/// printing `<client> <its current pane>`, or nothing.
+///
+/// A command that arrives over ssh is inside no tmux, so a bare `switch-client`
+/// or `display-message` over there acts on whichever client tmux calls current:
+/// the one that saw a key last. On a host with a terminal of its own attached
+/// as well (a laptop with its own window open, and a desktop ssh'd into it),
+/// the jump switched the LAPTOP's screen and left the one being looked at where
+/// it was. The second Enter then worked, every time, because landing in the ssh
+/// pane had sent that client a focus-in, which tmux counts as activity. Opening
+/// the picker from inside the ssh pane put its cursor on the laptop's pane the
+/// same way.
+///
+/// The jump's own ssh rides the ControlMaster connection the pane opened, so
+/// the far side hands it the very `$SSH_CONNECTION` the pane's tmux client was
+/// started with, and that is what picks the client out. With no shared master,
+/// or a host with no `/proc`, nothing matches and the caller falls back to
+/// tmux's own choice, which is what it did before. Two panes into one host
+/// through one master both match: the more recently active wins, tmux's own
+/// rule applied to the two candidates only.
+///
+/// POSIX sh with nothing bash-only, like the preamble above, and nothing that
+/// leans on word splitting either, so a zsh login shell reads it the same way.
+const OUR_CLIENT: &str = "[ -n \"$SSH_CONNECTION\" ] && \
+     tmux list-clients -F '#{client_activity} #{client_pid} #{client_name} #{pane_id}' 2>/dev/null | \
+     sort -rn | while read -r a p n w; do \
+     tr '\\0' '\\n' < \"/proc/$p/environ\" 2>/dev/null | \
+     grep -Fqx \"SSH_CONNECTION=$SSH_CONNECTION\" && { echo \"$n $w\"; break; }; done";
+
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -508,17 +537,44 @@ pub fn resolve_cur(pane: &str, panes: &[(String, String)], pane_cmd: &str) -> St
             return pane.to_string();
         }
     }
-    let (rc, out) = ssh(
-        &host,
-        "tmux display-message -p \"#{pane_id}\"",
-        env::num("TAIMUX_SSH_CUR_TIMEOUT", 2),
-    );
+    let (rc, out) = ssh(&host, &cur_cmd(), env::num("TAIMUX_SSH_CUR_TIMEOUT", 2));
     let rid = out.trim();
     if rc == 0 && rid.starts_with('%') {
         format!("{}:{}", host, rid)
     } else {
         pane.to_string()
     }
+}
+
+/// What `resolve_cur` asks a host: the current pane of the client in our ssh
+/// pane, or of tmux's own current client when that one cannot be told apart.
+fn cur_cmd() -> String {
+    format!(
+        "c=$({}); if [ -n \"$c\" ]; then echo \"${{c#* }}\"; \
+         else tmux display-message -p \"#{{pane_id}}\"; fi",
+        OUR_CLIENT
+    )
+}
+
+/// What `switch_remote` asks a host: put the client in our ssh pane on `lid`.
+///
+/// `-c` only when that client was found, through `set --` rather than a
+/// `${c:+…}` expansion, which zsh would hand tmux as ONE word.
+fn jump_cmd(lid: &str, zoom: bool) -> String {
+    let mut remote = format!(
+        "c=$({1}); set --; [ -z \"$c\" ] || set -- -c \"${{c%% *}}\"; \
+         tmux select-window -t {0} \\; select-pane -t {0} \\; switch-client \"$@\" -t {0}",
+        lid, OUR_CLIENT
+    );
+    if zoom {
+        // resize-pane -Z TOGGLES, so it is asked first, exactly as the local
+        // path does.
+        remote.push_str(&format!(
+            "\n[ \"$(tmux display-message -p -t {0} '#{{window_zoomed_flag}}')\" = 1 ] || tmux resize-pane -Z -t {0}",
+            lid
+        ));
+    }
+    remote
 }
 
 /// This host's index, for another host to read: `<pane> \t <blob>` per line.
@@ -651,6 +707,9 @@ pub fn pane_local(id: &str) -> &str {
 /// Drive another host's tmux AS A PEER, then bring the local client to its ssh
 /// pane.
 ///
+/// The client switched over there is the one in that ssh pane, not whichever
+/// one tmux calls current (`OUR_CLIENT` says why that is not the same thing).
+///
 /// **In that order**, so the pane is already showing the right window by the time
 /// the local client arrives in it. The other way round, a jump lands on whatever
 /// that host was last looking at and corrects itself a moment later.
@@ -661,19 +720,11 @@ pub fn switch_remote(host: &str, lid: &str, local_pane: &str, zoom: bool) -> Res
     if local_pane.is_empty() {
         return Err(format!("nothing is ssh'd into {} any more", host));
     }
-    let mut remote = format!(
-        "tmux select-window -t {0} \\; select-pane -t {0} \\; switch-client -t {0}",
-        lid
+    let (rc, _) = ssh(
+        host,
+        &jump_cmd(lid, zoom),
+        env::num("TAIMUX_SSH_TIMEOUT", 4),
     );
-    if zoom {
-        // resize-pane -Z TOGGLES, so it is asked first, exactly as the local
-        // path does.
-        remote.push_str(&format!(
-            "\n[ \"$(tmux display-message -p -t {0} '#{{window_zoomed_flag}}')\" = 1 ] || tmux resize-pane -Z -t {0}",
-            lid
-        ));
-    }
-    let (rc, _) = ssh(host, &remote, env::num("TAIMUX_SSH_TIMEOUT", 4));
     // A host that has gone quiet since the list was built still gets you taken
     // to its pane: that is where the dead connection is, and where you would go
     // to deal with it. Only the remote half is lost, and not silently.
@@ -1192,6 +1243,95 @@ mod tests {
         let mut m = std::fs::metadata(p).unwrap().permissions();
         m.set_mode(0o755);
         std::fs::set_permissions(p, m).unwrap();
+    }
+
+    /// Two clients on the far side: the host's own terminal, which saw a key
+    /// last, and the one the pane's ssh started. The jump has to move the
+    /// second, and the cursor has to come from it; when no client came in
+    /// through this connection, tmux's own choice stands as it always did.
+    ///
+    /// Real processes rather than a faked `/proc`: what is read is a live
+    /// process's own environment, which is the one thing a fixture cannot
+    /// stand in for. Run under every POSIX-ish shell present, zsh included,
+    /// since the far side's login shell is whatever that host's user has.
+    #[test]
+    fn the_far_side_picks_the_client_in_our_ssh_pane() {
+        let d = fixture("cl");
+        let log = d.join("log");
+        std::fs::write(
+            d.join("tmux"),
+            "#!/bin/sh\ncase \"$1\" in\n\
+             \x20 list-clients) printf '%s\\n' \"$CLIENTS\" ;;\n\
+             \x20 display-message) echo '%9' ;;\n\
+             \x20 *) printf '%s\\n' \"$*\" >> \"$LOG\" ;;\nesac\n",
+        )
+        .unwrap();
+        set_exec(&d.join("tmux"));
+        let conn = "10.0.0.1 50000 10.0.0.2 22";
+        let sleeper = |with: bool| {
+            let mut c = Command::new("sleep");
+            c.arg("30");
+            if with {
+                c.env("SSH_CONNECTION", conn);
+            } else {
+                c.env_remove("SSH_CONNECTION");
+            }
+            c.spawn().expect("sleep")
+        };
+        let mut theirs = sleeper(false);
+        let mut ours = sleeper(true);
+        let clients = format!(
+            "200 {} /dev/pts/1 %1\n100 {} /dev/pts/2 %2",
+            theirs.id(),
+            ours.id()
+        );
+        let path = format!("{}:/usr/bin:/bin", d.display());
+        let shells: Vec<&str> = ["sh", "bash", "zsh"]
+            .into_iter()
+            .filter(|s| Command::new(s).args(["-c", "true"]).output().is_ok())
+            .collect();
+        assert!(shells.contains(&"sh"));
+        for shell in shells {
+            let run = |script: &str, conn: &str| -> String {
+                let _ = std::fs::remove_file(&log);
+                let out = Command::new(shell)
+                    .args(["-c", script])
+                    .env("PATH", &path)
+                    .env("CLIENTS", &clients)
+                    .env("LOG", &log)
+                    .env("SSH_CONNECTION", conn)
+                    .output()
+                    .expect("shell");
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    std::fs::read_to_string(&log).unwrap_or_default()
+                )
+            };
+            let ask = "select-window -t %6 ; select-pane -t %6 ; switch-client";
+            assert_eq!(run(&cur_cmd(), conn), "%2\n", "{}", shell);
+            assert_eq!(
+                run(&jump_cmd("%6", false), conn),
+                format!("{} -c /dev/pts/2 -t %6\n", ask),
+                "{}",
+                shell
+            );
+            for other in ["10.0.0.9 1 10.0.0.2 22", ""] {
+                assert_eq!(run(&cur_cmd(), other), "%9\n", "{} [{}]", shell, other);
+                assert_eq!(
+                    run(&jump_cmd("%6", false), other),
+                    format!("{} -t %6\n", ask),
+                    "{} [{}]",
+                    shell,
+                    other
+                );
+            }
+        }
+        for c in [&mut theirs, &mut ours] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A pane that is not an ssh window resolves to itself, and the cheap

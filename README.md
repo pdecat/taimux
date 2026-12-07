@@ -1608,6 +1608,16 @@ list was built still takes you to its pane, because that is where the dead
 connection is; a host whose pane has *closed* since then refuses, and says so.
 Enter is the one key here that must never look like it did nothing.
 
+That host may have **more than one client** attached, such as a laptop with its
+own terminal open on the same tmux you reach from a desktop. Left to itself, its
+tmux would move whichever client saw a key last, which is the laptop's screen,
+and the jump would only land on the second try. So the client moved is the one
+in *your* ssh pane, picked out by the `$SSH_CONNECTION` it was started with: the
+jump's ssh shares the pane's `ControlMaster` connection, so the far side gives
+both the same one. Without a shared master (or on a host with no `/proc`)
+nothing matches, and the host's own choice stands. The cursor placement below
+asks the same client.
+
 Pressed from **inside** a nested session, the pane you are in is the ssh pane,
 which is not an agent row at all, so the picker would open on whichever local
 session sits nearest that pane precisely when you were already looking at one of
