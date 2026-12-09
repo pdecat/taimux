@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.3](https://github.com/pdecat/taimux/compare/v0.27.2...v0.27.3) (2026-12-09)
+
+
+### Bug fixes
+
+* a restart no longer moves a session up the by-date list ([c89acd7](https://github.com/pdecat/taimux/commit/c89acd71a79e408033a13c49071f25f202af619f))
+
 ## [0.27.2](https://github.com/pdecat/taimux/compare/v0.27.1...v0.27.2) (2026-12-07)
 
 
