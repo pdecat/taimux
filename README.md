@@ -185,7 +185,11 @@ idle list the session you left waiting a minute ago comes first, the one
 forgotten since yesterday last. It is bound on every list, one switch for all of
 them that stays on through `Tab`. "Last said something" is the newest turn in the
 session's transcript, its last message, and not when its hook line was written,
-because a resumed session rewrites that line with nothing said at all. Only
+because a resumed session rewrites that line with nothing said at all. For the
+same reason the transcript is read back as far as its last turn, up to 8 MB,
+when its last 64 KB hold none: every resume appends a few KB of bookkeeping with
+no timestamp, so a session restarted often enough has nothing else there, and
+reading only that far put it at the top of the list after every restart. Only
 claude reports it, so a session of any other agent keeps its place after every
 dated one, as does one on a host whose taimux predates the field. The same key
 sorts the [past list](#newest-first-or-best-match-first) by date, and a query

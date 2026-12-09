@@ -1015,8 +1015,8 @@ fn state_report(id: &str) -> i32 {
                 r.transcript.display()
             ),
             None => println!(
-                "transcript  no turn opened or closed in its last {} KB, {}",
-                turn::TAIL / 1024,
+                "transcript  no turn opened or closed in its last {} MB, {}",
+                turn::REACH / (1024 * 1024),
                 r.transcript.display()
             ),
         },

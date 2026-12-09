@@ -82,8 +82,8 @@ pub fn event_of(line: &str) -> Option<Event> {
 /// epoch milliseconds.
 ///
 /// `None` when the text holds none, which a long turn's tail legitimately can:
-/// the prompt is then further back than was read, and every tool call since has
-/// been keeping the hook line current anyway.
+/// the prompt is then further back than was read. So can a resumed session's,
+/// which is why `last_event_in` reads further back when this says `None`.
 pub fn last_event(text: &str) -> Option<(Event, i64)> {
     text.lines().rev().find_map(|line| {
         let ev = event_of(line)?;
@@ -92,10 +92,31 @@ pub fn last_event(text: &str) -> Option<(Event, i64)> {
     })
 }
 
-/// How much of a transcript's end is read. The records this looks for are
-/// small and sit at the very end when they matter at all: an interrupt is the
-/// last thing a stopped turn writes, and a turn's closing pair is its last two.
+/// How much of a transcript's end is read first. The records this looks for are
+/// small and sit at the very end when they matter for the state: an interrupt is
+/// the last thing a stopped turn writes, and a turn's closing pair is its last
+/// two.
 pub const TAIL: u64 = 64 * 1024;
+
+/// How far back a transcript is read, at most, when its tail holds no turn
+/// event: one more read at 1 MB, then one at this.
+///
+/// The state reading seldom needs it, since anything further back is older than
+/// the tail, but when the session last said something does, and the tail is not
+/// always where that is. **Every resume appends a few KB of bookkeeping**
+/// (`cost-state`, `last-prompt`, `custom-title`, `mode`, `permission-mode` and
+/// the like, none with a timestamp), so a session
+/// restarted a few dozen times has its last 64 KB filled with nothing else, and
+/// a turn that ran long and then never closed (a session killed mid-turn) has
+/// its prompt further back than that too. With no turn found, the time fell
+/// back to the hook line's mtime, which the resume had just rewritten, and
+/// every such row jumped to the top of the by-date list on each restart: three
+/// of twelve on one morning's restart (2.1.340). Across 832 transcripts on that
+/// host, the deepest last turn event sat 2.5 MB back and the median of those past
+/// 64 KB at 340 KB, so 1 MB settles most and this settles all of them. Only a
+/// transcript with no turn in it at all, a headless `-p` session's, pays for
+/// the whole reach, and no pane shows one.
+pub const REACH: u64 = 8 * 1024 * 1024;
 
 /// The last `max` bytes of a file, from the first whole line in them.
 pub fn read_tail(path: &Path, max: u64) -> Option<String> {
@@ -119,9 +140,24 @@ pub fn read_tail(path: &Path, max: u64) -> Option<String> {
     Some(text)
 }
 
-/// The newest turn event in the transcript at `path`.
+/// The newest turn event in the transcript at `path`: its last 64 KB, and
+/// further back, up to `REACH`, only when those hold none.
+///
+/// Each step reads its whole window again rather than only what lies before the
+/// last one. The windows are page cache, and the second step is rare: a
+/// transcript whose tail has a turn in it, nearly every one, costs exactly what
+/// it did.
 pub fn last_event_in(path: &Path) -> Option<(Event, i64)> {
-    last_event(&read_tail(path, TAIL)?)
+    let len = std::fs::metadata(path).ok()?.len();
+    for max in [TAIL, 1024 * 1024, REACH] {
+        if let Some(found) = last_event(&read_tail(path, max)?) {
+            return Some(found);
+        }
+        if max >= len {
+            break; // that read was the whole file
+        }
+    }
+    None
 }
 
 /// An ISO 8601 UTC timestamp to epoch milliseconds, which is all claude writes:
@@ -268,6 +304,36 @@ mod tests {
         // 15 bytes back lands inside "second line": that line goes, whole
         assert_eq!(read_tail(&f, 15).as_deref(), Some("third\n"));
         assert_eq!(read_tail(&dir.join("absent"), 10), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a resume appends, a dozen times over: a tail with no turn in it. The
+    /// turn before it is found all the same, and not the resume's own time.
+    #[test]
+    fn a_turn_behind_a_tail_of_resume_bookkeeping_is_still_found() {
+        let dir = std::env::temp_dir().join(format!("taimux-deep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("t.jsonl");
+        let cost = format!(
+            "{}\n",
+            r#"{"type":"cost-state","pad":"PAD"}"#.replace("PAD", &"x".repeat(1000))
+        );
+        let bookkeeping = cost.repeat(3 * TAIL as usize / cost.len());
+        std::fs::write(&f, format!("{}\n{}\n{}", TYPED, DURATION, bookkeeping)).unwrap();
+        assert_eq!(
+            last_event(&read_tail(&f, TAIL).unwrap()),
+            None,
+            "the tail alone has none"
+        );
+        assert_eq!(
+            last_event_in(&f),
+            Some((Event::Over, epoch_ms("2026-09-22T21:31:20.977Z").unwrap()))
+        );
+        // and a transcript with no turn anywhere still says so
+        let g = dir.join("none.jsonl");
+        std::fs::write(&g, format!("{}\n{}", NOTIFIED, bookkeeping)).unwrap();
+        assert_eq!(last_event_in(&g), None);
+        assert_eq!(last_event_in(&dir.join("absent")), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

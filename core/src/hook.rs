@@ -377,7 +377,9 @@ pub fn hook_entry(pane_id: &str, pid: i32) -> Option<Entry> {
 /// The line's own mtime stands in only where the transcript has no answer. It is
 /// not the better reading when it is newer, because a line is rewritten without
 /// anything being said: a resumed session writes one the moment it starts, and a
-/// sort on that would put every session a restart touched at the top.
+/// sort on that would put every session a restart touched at the top. Which is
+/// also why the transcript is read past its tail when that holds no turn: the
+/// same resume appends bookkeeping that can fill it (see `turn::REACH`).
 pub fn last_said(line_at: i64, turn: Option<(crate::turn::Event, i64)>) -> i64 {
     turn.map_or(line_at, |(_, at)| at)
 }
@@ -388,7 +390,8 @@ pub fn last_said(line_at: i64, turn: Option<(crate::turn::Event, i64)>) -> i64 {
 ///
 /// Mostly this is the interrupt, which fires no hook at all (see `turn`). The
 /// transcript is found the way `conv` finds it for a restart, off the pane map
-/// and the live argv, and costs one read of its last 64 KB.
+/// and the live argv, and costs one read of its last 64 KB, more only where
+/// those hold no turn at all.
 pub fn current(pane_id: &str, pid: i32) -> Option<Entry> {
     let mut e = hook_entry(pane_id, pid)?;
     let cwd = std::fs::read_link(format!("/proc/{}/cwd", pid))
