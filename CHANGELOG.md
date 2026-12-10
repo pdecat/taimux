@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.28.0](https://github.com/pdecat/taimux/compare/v0.27.3...v0.28.0) (2026-12-10)
+
+
+### Features
+
+* restart a pane whose own process is claude by respawning it ([9fdca41](https://github.com/pdecat/taimux/commit/9fdca41da1ec0f9e6b07dc58c277eeec73021041))
+
+
+### Bug fixes
+
+* a pane that closed with its session is reported lost on tmux 3.7 ([c113e30](https://github.com/pdecat/taimux/commit/c113e30dc858813ab9c00941af279f49a51003e3))
+
 ## [0.27.3](https://github.com/pdecat/taimux/compare/v0.27.2...v0.27.3) (2026-12-09)
 
 
