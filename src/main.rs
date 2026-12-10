@@ -336,6 +336,22 @@ fn restart_main(o: &taimux_cli::restart::Opts, go: bool, ask: bool) -> i32 {
     // worked: two panes showing one session both get attached again, but the
     // session is respawned once.
     let mut respawned: HashMap<String, bool> = HashMap::new();
+    // A pane with no shell under the `claude attach` client it runs closes the
+    // moment that client exits, and the client exits by itself as soon as its
+    // session is respawned: possibly while another pane on the same session is
+    // the one being handled. So every such pane is kept open from before the
+    // first respawn to the end of the run, and a session one of its panes
+    // cannot be kept for is not respawned at all.
+    let driver = taimux_cli::restart::LiveDriver;
+    let mut kept = Vec::new();
+    let mut unkept: Vec<String> = Vec::new();
+    for g in plan.go.iter().filter(|g| g.no_shell) {
+        let Some(job) = &g.respawn else { continue };
+        match taimux_cli::restart::Kept::begin(&driver, &g.pane) {
+            Some(k) => kept.push(k),
+            None => unkept.push(job.clone()),
+        }
+    }
     for g in &plan.go {
         print!("restarting {} ({}) ... ", g.pane, g.target);
         let _ = std::io::stdout().flush();
@@ -343,29 +359,17 @@ fn restart_main(o: &taimux_cli::restart::Opts, go: bool, ask: bool) -> i32 {
         // shows the pane at the row it has now rather than dropping it while it
         // runs a shell. See `restarting`.
         let _held = taimux_core::restarting::Held::begin(&g.pane);
-        match &g.respawn {
-            None => match taimux_cli::restart::restart_pane(&g.pane, g.pid, &g.cmd) {
-                taimux_cli::restart::Outcome::Typed => {}
-                taimux_cli::restart::Outcome::StillRunning => {
-                    println!("did not exit, left alone");
-                    bad += 1;
-                    continue;
-                }
-                taimux_cli::restart::Outcome::PaneGone { dead } => {
-                    println!("{}", taimux_cli::restart::lost_line(g, dead));
-                    lost += 1;
-                    continue;
-                }
-                taimux_cli::restart::Outcome::TypeFailed => {
+        let outcome = match &g.respawn {
+            None => taimux_cli::restart::restart_pane(g),
+            Some(job) => {
+                if unkept.contains(job) {
                     println!(
-                        "exited, but typing the resume command failed: resume it with `{}` in {}",
-                        g.cmd, g.cwd
+                        "a pane on background session {} has no shell under its client and could not be kept open, left alone",
+                        job
                     );
                     bad += 1;
                     continue;
                 }
-            },
-            Some(job) => {
                 // Respawned first and the pane touched after, so a refusal
                 // leaves the pane exactly as it was, still showing the session.
                 let done = match respawned.get(job) {
@@ -384,12 +388,17 @@ fn restart_main(o: &taimux_cli::restart::Opts, go: bool, ask: bool) -> i32 {
                     bad += 1;
                     continue;
                 }
-                if !taimux_cli::restart::reattach(&g.pane, g.pid, &g.cmd) {
-                    println!("respawned, but its client did not exit: attach it by hand");
-                    bad += 1;
-                    continue;
-                }
+                taimux_cli::restart::reattach(g)
             }
+        };
+        if let Some((line, gone)) = taimux_cli::restart::fell_short(g, &outcome) {
+            println!("{}", line);
+            if gone {
+                lost += 1;
+            } else {
+                bad += 1;
+            }
+            continue;
         }
         // Wait for the replacement to come up, and say which version it is: the
         // whole point of the exercise is that it is the installed one.
@@ -401,8 +410,12 @@ fn restart_main(o: &taimux_cli::restart::Opts, go: bool, ask: bool) -> i32 {
             else {
                 break;
             };
-            newpid = taimux_core::proc::children_of(ppid.trim().parse().unwrap_or(0))
-                .into_iter()
+            // The pane's own process first: in a pane with no shell under
+            // claude, the respawned claude is the pane's process.
+            let ppid: i32 = ppid.trim().parse().unwrap_or(0);
+            newpid = std::iter::once(ppid)
+                .filter(|p| *p > 0)
+                .chain(taimux_core::proc::children_of(ppid))
                 .find(|c| {
                     taimux_cli::restart::version_of_pid(*c, &taimux_cli::restart::versions_dir())
                         .is_some()
@@ -471,6 +484,8 @@ fn restart_main(o: &taimux_cli::restart::Opts, go: bool, ask: bool) -> i32 {
             }
         }
     }
+    // Their own `remain-on-exit` back as it was, now every one has come back.
+    drop(kept);
     // Background sessions no pane shows: the respawn is all there is to do,
     // and the new worker, found by its job id, says which version it came up on.
     for b in &plan.go_bg {
