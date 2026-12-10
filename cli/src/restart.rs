@@ -937,11 +937,32 @@ impl Driver for LiveDriver {
         alive(pid)
     }
     fn pane_dead(&self, pane: &str) -> Option<bool> {
-        tmux::ask(&["display-message", "-p", "-t", pane, "#{pane_dead}"]).map(|d| d.trim() == "1")
+        pane_dead_of(
+            pane,
+            &tmux::ask(&[
+                "display-message",
+                "-p",
+                "-t",
+                pane,
+                "#{pane_id} #{pane_dead}",
+            ])?,
+        )
     }
     fn sleep_ms(&self, ms: u64) {
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
+}
+
+/// Whether a pane is dead, from `#{pane_id} #{pane_dead}` as tmux expanded it,
+/// and `None` when it is not the pane asked about. tmux 3.7 answers a
+/// `display-message -t` naming a pane that has gone with an empty expansion and
+/// a success, measured on 3.7b, so a gone pane read `#{pane_dead}` as `""`, which
+/// is to say alive, and a session that went with its pane was reported as a
+/// failed typing rather than as lost. The id has to come back for the answer to
+/// count.
+fn pane_dead_of(pane: &str, got: &str) -> Option<bool> {
+    let (id, dead) = got.trim().split_once(' ')?;
+    (id == pane).then(|| dead == "1")
 }
 
 /// Interrupt a session, wait for it to go, and type its replacement.
@@ -2595,6 +2616,18 @@ mod plan_tests {
             let p = plan_of(&e, &opts());
             assert_eq!(p.go.len(), 1, "{:?}: {:?}", login, p.skipped);
         }
+    }
+
+    /// tmux 3.7b answers `display-message -t` on a pane that has gone with an
+    /// empty expansion and a success: only the id coming back says the pane is
+    /// still there.
+    #[test]
+    fn a_pane_is_dead_or_alive_only_when_its_id_comes_back() {
+        assert_eq!(pane_dead_of("%1", "%1 0"), Some(false));
+        assert_eq!(pane_dead_of("%1", "%1 1\n"), Some(true));
+        assert_eq!(pane_dead_of("%1", " "), None);
+        assert_eq!(pane_dead_of("%1", ""), None);
+        assert_eq!(pane_dead_of("%1", "%12 1"), None);
     }
 
     #[test]
