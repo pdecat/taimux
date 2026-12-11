@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.1](https://github.com/pdecat/taimux/compare/v0.28.0...v0.28.1) (2026-12-11)
+
+
+### Bug fixes
+
+* a claude attach pane is named after the session it shows, not its old pane map ([6ba5f2d](https://github.com/pdecat/taimux/commit/6ba5f2de97bed28c4e290d1f398ab664c61fdd13))
+
 ## [0.28.0](https://github.com/pdecat/taimux/compare/v0.27.3...v0.28.0) (2026-12-10)
 
 
