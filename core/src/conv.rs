@@ -3,17 +3,20 @@
 //! Comes first because the indexer needs it: nothing can be indexed until it is
 //! known which transcript each live pane is talking to.
 //!
-//! Three rungs here, in this order, and the order is the whole design:
+//! Four rungs here, in this order, and the order is the whole design:
 //!
 //! 0. **The session's own word**: the `sessionId` a claude process keeps in its
 //!    own status file (`status`), which follows a `/clear` the moment it happens
 //!    and needs no hook installed at all.
-//! 1. **The pane map**, written by a `SessionStart` hook, so it covers startup,
-//!    resume, clear and compact alike. Ranked top because it is rewritten on
-//!    every one of those, which means it tracks a `/clear` or an in-session
-//!    `/resume` that leaves the argv below stale.
-//! 2. **The live argv**, which covers every session a previous restart pass
-//!    relaunched.
+//! 1. **`claude attach <id>` in the live argv**, which names its session
+//!    outright. Ahead of the map because an attach client fires no hook, so any
+//!    map its pane has is the previous process's.
+//! 2. **The pane map**, written by a `SessionStart` hook, so it covers startup,
+//!    resume, clear and compact alike. Ranked above the rest of the argv because
+//!    it is rewritten on every one of those, which means it tracks a `/clear` or
+//!    an in-session `/resume` that leaves the argv below stale.
+//! 3. **The rest of the live argv**, which covers every session a previous
+//!    restart pass relaunched.
 //!
 //! The rest of the ladder (title matching, the newest-transcript fallback) lands
 //! with restart, which is the only thing that needs it.
@@ -152,6 +155,32 @@ pub fn resolve_from_pane(pane: &str, cwd: &str, pid: i32) -> Option<Resolved> {
             why: "its own status file",
         });
     }
+    from_rungs(pane, cwd, &argv_of(pid))
+}
+
+/// The rungs after the status file, with the argv handed in so they can be
+/// tested without a live process.
+fn from_rungs(pane: &str, cwd: &str, argv: &[String]) -> Option<Resolved> {
+    let (att, sid, res) = from_argv(argv);
+
+    // `claude attach <id>` comes before the pane map, and settles it either way:
+    // the session it names, or nothing. An attach client fires no hook, so a map
+    // for its pane was written by whatever the pane ran BEFORE, which is usually
+    // the very conversation that was backgrounded into the session it now
+    // attaches to: a stub of a few records with no title. Read first, that map
+    // put such a pane on the stub, and its row came up with no name.
+    //
+    // It is also the one shape that can put a pane on a conversation belonging
+    // to ANOTHER directory: attach runs wherever you happen to be, while the
+    // session keeps the project it was created in. So the id is looked up across
+    // every project, not under the pane's cwd.
+    if let Some(a) = att {
+        return transcript_by_id(&a).map(|t| Resolved {
+            transcript: t,
+            why: "attach in argv",
+        });
+    }
+
     let mf = claude_dir()
         .join("tmux-panes")
         .join(format!("{}.json", pane.trim_start_matches('%')));
@@ -169,24 +198,6 @@ pub fn resolve_from_pane(pane: &str, cwd: &str, pid: i32) -> Option<Resolved> {
     let pdir = project_dir_for(cwd);
     if !pdir.is_dir() {
         return None;
-    }
-    let argv = argv_of(pid);
-    if argv.is_empty() {
-        return None;
-    }
-    let (att, sid, res) = from_argv(&argv);
-
-    // Looked up before the two below because it is the most explicit of the
-    // three, and separately from them because it is the one shape that can put a
-    // pane on a conversation belonging to ANOTHER directory: attach runs wherever
-    // you happen to be, while the session keeps the project it was created in.
-    if let Some(a) = att {
-        if let Some(t) = transcript_by_id(&a) {
-            return Some(Resolved {
-                transcript: t,
-                why: "attach in argv",
-            });
-        }
     }
     for (v, why) in [(sid, "--session-id in argv"), (res, "--resume in argv")] {
         let Some(v) = v else { continue };
@@ -365,6 +376,57 @@ mod attach_tests {
         std::env::remove_var("CLAUDE_CONFIG_DIR");
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// An attach client fires no hook, so the map its pane carries is the
+    /// previous process's. Live example: a pane started a conversation that was
+    /// backgrounded straight away, then ran `claude attach f8ec8d09` for two
+    /// days, and its map still named the stub left behind, ten records and no
+    /// title, so its row had no name on the host or anywhere it was listed.
+    #[test]
+    fn attach_wins_over_the_map_its_pane_kept_from_before() {
+        let _guard = crate::env::ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("jmattmap{}", std::process::id()));
+        let proj = root.join("projects/-work");
+        let panes = root.join("tmux-panes");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&panes).unwrap();
+        std::env::set_var("CLAUDE_CONFIG_DIR", &root);
+        let stub = proj.join("e1ec2dc5-9778-4e45-a13f-aecc562dcb83.jsonl");
+        let bg = proj.join("f8ec8d09-2414-4fb5-907c-69c4fdc88eb3.jsonl");
+        std::fs::write(&stub, "").unwrap();
+        std::fs::write(&bg, "").unwrap();
+        std::fs::write(
+            panes.join("7.json"),
+            format!(
+                r#"{{"transcript_path":"{}","cwd":"/work"}}"#,
+                stub.display()
+            ),
+        )
+        .unwrap();
+        let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        let got = from_rungs("%7", "/work", &argv(&["claude", "attach", "f8ec8d09"]));
+        assert_eq!(
+            got,
+            Some(Resolved {
+                transcript: bg,
+                why: "attach in argv"
+            })
+        );
+
+        // A session whose transcript cannot be found is not the map's either.
+        assert_eq!(
+            from_rungs("%7", "/work", &argv(&["claude", "attach", "0badc0de"])),
+            None
+        );
+
+        // Any other claude in that pane still reads the map.
+        let got = from_rungs("%7", "/work", &argv(&["claude"])).expect("resolved");
+        assert_eq!((got.transcript, got.why), (stub, "pane map"));
+
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 /// How far back the title scan looks, and how many transcripts it will consider.
@@ -510,8 +572,8 @@ fn is_uuid(s: &str) -> bool {
     })
 }
 
-/// The whole ladder: the pane map, the argv, the pane title, and a project with
-/// only one recent transcript in it.
+/// The whole ladder: an attach argv, the pane map, the rest of the argv, the pane
+/// title, and a project with only one recent transcript in it.
 ///
 /// `Err` carries why it refused, which is the whole point of a refusal here:
 /// restarting the wrong conversation is worse than not restarting.

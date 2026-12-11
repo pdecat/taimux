@@ -1692,28 +1692,32 @@ by a ladder that **refuses rather than guesses** at the bottom, because resuming
 the wrong conversation pulls another pane's history in and orphans the work that
 was actually here:
 
-1. the **pane map** written by a `SessionStart` hook, which is rewritten on
-   startup, resume, `/clear` and compact alike, so it tracks a session that
-   changed conversation mid-life. Checked against the pane's cwd, which is what
-   stops a nested `claude -p` (it inherits `$TMUX_PANE`) handing over its
-   throwaway session;
-2. an explicit **`--resume` in the live argv**, which covers every pane a
-   previous restart relaunched. A *forked* session is the trap: it runs as
-   `--session-id <new> --fork-session --resume <PARENT>`, so the `--resume` value
-   names somebody else's conversation and the id is taken instead. **`claude
-   attach <id>`** counts here too, and it is the one shape that can put a pane on
-   a conversation from *another* directory (attach runs wherever you happen to be,
+1. **`claude attach <id>` in the live argv**, which names its session outright
+   and settles the question either way. It comes before the pane map because an
+   attach client fires no hook: a map for its pane was written by whatever ran
+   there before, typically the conversation that was backgrounded into the very
+   session it now attaches to. It is also the one shape that can put a pane on a
+   conversation from *another* directory (attach runs wherever you happen to be,
    while the session keeps the project it was created in), so its id is looked up
    across every project rather than under the pane's cwd. Only as the *first*
    argument: a flag in front of it shifts it out of the subcommand slot and claude
    reads the whole line as a prompt instead. An id matching more than one
    transcript is refused rather than guessed at;
-3. the **pane title** against the titles each recent transcript recorded, in both
+2. the **pane map** written by a `SessionStart` hook, which is rewritten on
+   startup, resume, `/clear` and compact alike, so it tracks a session that
+   changed conversation mid-life. Checked against the pane's cwd, which is what
+   stops a nested `claude -p` (it inherits `$TMUX_PANE`) handing over its
+   throwaway session;
+3. an explicit **`--resume` in the live argv**, which covers every pane a
+   previous restart relaunched. A *forked* session is the trap: it runs as
+   `--session-id <new> --fork-session --resume <PARENT>`, so the `--resume` value
+   names somebody else's conversation and the id is taken instead;
+4. the **pane title** against the titles each recent transcript recorded, in both
    prefix directions and with or without the title hook's `<project>: ` prefix;
-4. when several sessions share a title, a **`tool-results` path in the pane's own
+5. when several sessions share a title, a **`tool-results` path in the pane's own
    scrollback**, which is pane-anchored evidence. Only ever used to narrow an
    existing title match, never alone;
-5. a project directory holding exactly **one** recent transcript.
+6. a project directory holding exactly **one** recent transcript.
 
 ### `taimux restart`
 

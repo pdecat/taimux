@@ -277,7 +277,7 @@ pub fn index_one(id: &str, agent: &str, key: &str) -> bool {
 /// the eight-field `list`. The pid is what makes a pane's argv readable, and in
 /// the list format that column holds the version instead, which parses as pid 0.
 /// That was silent: every pane with a `SessionStart` pane map resolved anyway off
-/// rung 1, and only a `claude attach` pane, which has no map, came back
+/// that map, and only a `claude attach` pane, whose client writes none, came back
 /// unresolved.
 pub fn live_transcripts(rows: &str) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
