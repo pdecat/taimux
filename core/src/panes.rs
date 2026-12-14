@@ -432,6 +432,29 @@ pub fn running(
         .or_else(|| prober.probe(exe, agent))
 }
 
+/// When the session a pane SHOWS last said something, in epoch milliseconds:
+/// what ctrl-s sorts the live lists on.
+///
+/// A pane that only shows a session another process runs is dated by that
+/// session's transcript, the way its version is that process's. Its own hook
+/// line is no use: an attach client fires no hook at all, and a pane whose
+/// conversation was moved into the background has one frozen at the move. Read
+/// off the hook line alone, an attach pane went out with no date, and ctrl-s put
+/// it after every session that had one, under sessions idle for days.
+///
+/// Every other pane is dated by its hook line, which `hook::current` has already
+/// brought up to date from its transcript.
+pub fn last_said(
+    own: Option<&crate::status::Own>,
+    hook: Option<&crate::hook::Entry>,
+) -> Option<i64> {
+    own.filter(|o| o.via.elsewhere())
+        .and_then(|o| o.transcript())
+        .and_then(|t| crate::turn::last_event_in(&t))
+        .map(|(_, at)| at)
+        .or_else(|| hook.map(|e| e.last).filter(|&t| t > 0))
+}
+
 /// The full row for one pane, without its line end, or None when it runs no
 /// agent.
 fn row_of(
@@ -476,10 +499,8 @@ fn row_of(
     } else {
         "-"
     };
-    let last = hook
-        .as_ref()
-        .filter(|e| e.last > 0)
-        .map_or_else(|| "-".to_string(), |e| e.last.to_string());
+    let last =
+        last_said(own.as_ref(), hook.as_ref()).map_or_else(|| "-".to_string(), |at| at.to_string());
     let mode = hook.map(|e| e.mode).unwrap_or_else(|| "-".into());
 
     // The version of the process running the session the pane SHOWS, which is
@@ -902,5 +923,66 @@ mod tests {
         let states: Vec<&str> = out.lines().map(|l| l.split('\t').nth(5).unwrap()).collect();
         assert_eq!(states, [PANE, "idle", PANE, "run"]);
         assert!(out.contains("\tagent\t"), "the agent row is kept whole");
+    }
+
+    /// An attach pane writes no hook line, so it used to go out with no date and
+    /// ctrl-s sank it under sessions idle for days. Live example: `claranet:13.6`
+    /// on pdecatlttd, attached to a background session that had finished a turn
+    /// minutes before, listed after every dated row.
+    #[test]
+    fn a_pane_showing_a_background_session_is_dated_by_that_session() {
+        use crate::status::{Own, Via};
+        let _guard = crate::env::ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("jmlast{}", std::process::id()));
+        let proj = root.join("projects/-w");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::env::set_var("CLAUDE_CONFIG_DIR", &root);
+        std::fs::write(
+            proj.join("858ab0b3.jsonl"),
+            concat!(
+                r#"{"type":"system","subtype":"turn_duration","timestamp":"2026-12-14T09:00:00.000Z"}"#,
+                "\n",
+                r#"{"type":"last-prompt","lastPrompt":"x"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let turn = crate::turn::epoch_ms("2026-12-14T09:00:00.000Z").unwrap();
+        let own = |via| Own {
+            status: "idle".into(),
+            waiting_for: String::new(),
+            session_id: "858ab0b3".into(),
+            cwd: "/w".into(),
+            at: 0,
+            pid: 1,
+            name: String::new(),
+            job: String::new(),
+            via,
+        };
+        let frozen = crate::hook::Entry {
+            state: "idle".into(),
+            mode: "-".into(),
+            at: 1_000,
+            last: 1_000,
+        };
+
+        // No hook line at all: the session it shows says when.
+        assert_eq!(last_said(Some(&own(Via::Attached)), None), Some(turn));
+        // A hook line frozen at the move is the old conversation's, not this one.
+        assert_eq!(
+            last_said(Some(&own(Via::MovedTo)), Some(&frozen)),
+            Some(turn)
+        );
+        // A pane running its own session is dated by its hook line, as before.
+        assert_eq!(
+            last_said(Some(&own(Via::OwnFile)), Some(&frozen)),
+            Some(1_000)
+        );
+        assert_eq!(last_said(None, Some(&frozen)), Some(1_000));
+        // Nothing to go on is still no date, not zero.
+        assert_eq!(last_said(None, None), None);
+
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

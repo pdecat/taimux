@@ -1048,9 +1048,9 @@ fn state_report(id: &str) -> i32 {
     }
     // What ctrl-s sorts the live lists on, so an order that looks wrong can be
     // read off here the way a state that looks wrong can.
-    match current.as_ref().map(|c| c.last).filter(|&t| t > 0) {
+    match taimux_core::panes::last_said(own.as_ref(), current.as_ref()) {
         Some(t) => println!("last said   {}", ago(t)),
-        None => println!("last said   not known without a hook line from this process"),
+        None => println!("last said   not known: no hook line, and no turn in the transcript"),
     }
     let lines: Vec<&str> = screen.lines().collect();
     println!(

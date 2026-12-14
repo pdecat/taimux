@@ -189,9 +189,13 @@ because a resumed session rewrites that line with nothing said at all. For the
 same reason the transcript is read back as far as its last turn, up to 8 MB,
 when its last 64 KB hold none: every resume appends a few KB of bookkeeping with
 no timestamp, so a session restarted often enough has nothing else there, and
-reading only that far put it at the top of the list after every restart. Only
-claude reports it, so a session of any other agent keeps its place after every
-dated one, as does one on a host whose taimux predates the field. The same key
+reading only that far put it at the top of the list after every restart. A
+pane that only shows a background session (`claude attach <id>`, or one whose
+conversation was moved into the background) is dated by that session's own
+transcript: an attach client writes no hook line, and without that it went out
+with no date and sank under sessions idle for days. Only claude reports it, so
+a session of any other agent keeps its place after every dated one, as does one
+on a host whose taimux predates the field. The same key
 sorts the [past list](#newest-first-or-best-match-first) by date, and a query
 keeps the order it sets.
 
