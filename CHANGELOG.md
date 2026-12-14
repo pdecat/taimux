@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.2](https://github.com/pdecat/taimux/compare/v0.28.1...v0.28.2) (2026-12-14)
+
+
+### Bug fixes
+
+* a pane showing a background session is dated by that session ([4440167](https://github.com/pdecat/taimux/commit/44401674ed692dcbf386fa32f22fd613f4f0f836))
+
 ## [0.28.1](https://github.com/pdecat/taimux/compare/v0.28.0...v0.28.1) (2026-12-11)
 
 
