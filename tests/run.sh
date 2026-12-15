@@ -1265,6 +1265,11 @@ FEED
   eq "an alt chord types nothing at all"    "a" "$(kquery)"
   kkey C-u
   kqexpect "ctrl-u clears the query"        ""
+  # …and so does F9, for a query pasted from a phone with its keyboard down:
+  # holding a key-bar backspace through a URL is the alternative.
+  ktmux send-keys 'abc' 2>/dev/null; kqwait abc
+  kkey F9
+  kqexpect "F9 clears it too"               ""
 
   # ctrl-l repaints. The check is not that the screen looks right, it is that
   # STDOUT is untouched: `Terminal::clear` would have been the obvious call and
@@ -1354,7 +1359,7 @@ else
   n=0; while [ "$n" -lt 60 ] && ! pscreen | grep -q 'No agent sessions'; do n=$((n+1)); sleep 0.05; done
   ptmux send-keys BTab 2>/dev/null
   pexpect "the past list opens newest first"   "trial,restart,apple,cherry"
-  has   "…and offers ctrl-s there"          "$(pscreen | sed -n '3p')" "ctrl-s: sort by date"
+  has   "…and offers it there, as f4"       "$(pscreen | sed -n '3p')" "f4: sort by date"
   ptmux send-keys 'tart' 2>/dev/null
   pexpect "a query ranks the word start first" "cherry,restart,trial"
   ptmux send-keys C-s 2>/dev/null
@@ -1369,7 +1374,7 @@ else
   # On to a live list, which sorts by date too, and the switch is still off.
   ptmux send-keys Tab 2>/dev/null
   n=0; while [ "$n" -lt 60 ] && pscreen | sed -n '1p' | grep -q 'past sessions'; do n=$((n+1)); sleep 0.05; done
-  has   "a live list offers ctrl-s too"    "$(pscreen | sed -n '3p')" "ctrl-s: sort by date"
+  has   "a live list offers it too"        "$(pscreen | sed -n '3p')" "f4: sort by date"
   hasnt "…still off"                       "$(pscreen | sed -n '3p')" "sort by date (on)"
   ptmux send-keys Escape 2>/dev/null
   n=0; while [ "$n" -lt 60 ] && ptmux has-session 2>/dev/null; do n=$((n+1)); sleep 0.05; done
@@ -1427,7 +1432,7 @@ IFEED
     "TAIMUX_SELF=$IT/feed TAIMUX_SEARCH=0 TAIMUX_SESSIONS=0 TAIMUX_REMOTE=0 \
      XDG_RUNTIME_DIR=$IT/run $KBIN tui >$IT/chosen 2>$IT/err" 2>/dev/null
   iexpect "the picker opens on every session, in tmux order" "apple,banana,cherry,date,elder"
-  has   "…and offers ctrl-s there"          "$(iscreen | sed -n '3p')" "ctrl-s: sort by date"
+  has   "…and offers it there, as f4"       "$(iscreen | sed -n '3p')" "f4: sort by date"
   itmux send-keys C-s 2>/dev/null
   iexpect "ctrl-s orders them by the last message, the one that cannot say last" \
           "elder,banana,date,apple,cherry"
@@ -1437,8 +1442,10 @@ IFEED
   iexpect "the idle list keeps the order through Tab" "banana,date,apple,cherry"
   has   "…and says so"                      "$(iscreen | sed -n '1p')" "by date"
   has   "…as does the header"               "$(iscreen | sed -n '3p')" "sort by date (on)"
-  itmux send-keys C-s 2>/dev/null
-  iexpect "a second press puts tmux order back" "apple,banana,cherry,date"
+  # Off again by F4, the key standing in for ctrl-s on a phone's key bar,
+  # which proves the two are one switch and not two that happen to agree.
+  itmux send-keys F4 2>/dev/null
+  iexpect "F4, a second press, puts tmux order back" "apple,banana,cherry,date"
   hasnt "…and the border stops saying so"   "$(iscreen | sed -n '1p')" "by date"
   itmux send-keys Escape 2>/dev/null
   n=0; while [ "$n" -lt 60 ] && itmux has-session 2>/dev/null; do n=$((n+1)); sleep 0.05; done
@@ -1507,10 +1514,10 @@ QFEED
   qtmux send-keys C-u 2>/dev/null
   qtmux send-keys -l "$QURL" 2>/dev/null
   qexpect "a URL no live session said matches nothing there" "Nothing matches"
-  hasnt "…and, searching already, offers no further key" "$(qscreen)" "ctrl-t searches"
+  hasnt "…and, searching already, offers no further key" "$(qscreen)" "searches what was said"
   qtmux send-keys C-t 2>/dev/null
   qexpect "ctrl-t turns the live list's search off, and the note then names it" \
-          "ctrl-t searches what was said in them too"
+          "f3 (ctrl-t) searches what was said in them too"
   hasnt "…with the border no longer claiming a search" "$(qscreen | sed -n '1p')" "⌕"
   qtmux send-keys C-u 2>/dev/null
   qtmux send-keys BTab 2>/dev/null
@@ -1520,8 +1527,8 @@ QFEED
   qexpect "…so the same URL finds the conversation it was said in" "cherry tart"
   hasnt "…and only that one"                  "$(qscreen | sed -n '4,11p')" "apple pie"
   has   "…saying why it is there"             "$(qscreen | sed -n '4,11p')" "⌕"
-  qtmux send-keys C-t 2>/dev/null
-  qexpect "ctrl-t turns it off for the past list" "Nothing matches"
+  qtmux send-keys F3 2>/dev/null
+  qexpect "F3 turns it off for the past list, as ctrl-t does" "Nothing matches"
   hasnt "…and the border stops claiming a search" "$(qscreen | sed -n '1p')" "⌕"
   qtmux send-keys Escape 2>/dev/null
   n=0; while [ "$n" -lt 60 ] && qtmux has-session 2>/dev/null; do n=$((n+1)); sleep 0.05; done
@@ -2244,7 +2251,7 @@ EFEED
   etmux send-keys 'zzzz' 2>/dev/null
   if ewait "Nothing matches zzzz"; then ok "a query that matches nothing says so"
   else no "a query that matches nothing says so" "screen: [$(etmux capture-pane -p | sed -n '4p')]"; fi
-  has "…and points at ctrl-u" "$(etmux capture-pane -p 2>/dev/null)" "ctrl-u"
+  has "…and points at f9 (ctrl-u)" "$(etmux capture-pane -p 2>/dev/null)" "f9 (ctrl-u)"
   etmux kill-server 2>/dev/null; sleep 0.3
 
   # And the state BEFORE the first scan lands. It used to be synchronous, so a

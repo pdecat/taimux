@@ -602,32 +602,65 @@ fn filter(list: &[rows::Row], query: &str, matcher: &SkimMatcherV2, by_date: boo
     kept.into_iter().map(|(_, _, i)| i).collect()
 }
 
+/// The chord a function key stands in for.
+///
+/// Every action the picker binds to a ctrl chord can be reached without
+/// a keyboard this way. A phone SSH client such as ConnectBot keeps F1 to F12,
+/// arrows, Tab, Enter and Esc on a bar of its own, so the soft keyboard, which
+/// covers half the popup, only has to come up to type a query. The chords stay
+/// bound: the key is rewritten into its chord before the match, so the two can
+/// never drift into doing different things.
+///
+/// F1 is left alone, as the key the tmux binding opens the picker with. F8 has no
+/// chord, so it is matched on its own.
+fn chord_of(code: KeyCode) -> Option<char> {
+    match code {
+        KeyCode::F(2) => Some('/'),
+        KeyCode::F(3) => Some('t'),
+        KeyCode::F(4) => Some('s'),
+        KeyCode::F(5) => Some('r'),
+        KeyCode::F(6) => Some('o'),
+        KeyCode::F(7) => Some('x'),
+        KeyCode::F(9) => Some('u'),
+        _ => None,
+    }
+}
+
 /// What the picker says it can do. Only what is really bound: a header promising
 /// a key that does nothing is worse than a shorter one.
+///
+/// It names the function keys rather than the chords they alias (see
+/// `chord_of`): they are what a phone can press, and each is shorter, so more of
+/// the line fits in a narrow popup. In key order, so the line reads like the
+/// key bar it is there for.
 fn header(script: bool, ended: bool, search_key: bool, search_on: bool, by_date: bool) -> String {
     let mut h = String::from("enter: switch");
     if ended {
         h.push_str("/resume");
     }
-    h.push_str("   tab: filter   ctrl-r: refresh   ctrl-/: preview");
+    h.push_str("   tab: filter   f2: preview");
     if search_key {
         h.push_str(if search_on {
-            "   ctrl-t: search text (on)"
+            "   f3: search text (on)"
         } else {
-            "   ctrl-t: search text"
+            "   f3: search text"
         });
     }
     h.push_str(if by_date {
-        "   ctrl-s: sort by date (on)"
+        "   f4: sort by date (on)"
     } else {
-        "   ctrl-s: sort by date"
+        "   f4: sort by date"
     });
+    h.push_str("   f5: refresh");
     if script {
         // "outdated" and not "stale", which it said until the list of those rows
         // got a Tab stop of its own: two words for one thing on the same screen
         // reads as two different things.
-        h.push_str("   ctrl-x: restart   ctrl-o: hand off   f8: restart all outdated");
+        h.push_str("   f6: hand off   f7: restart   f8: restart all outdated");
     }
+    // f9 clears the query, and is named where that matters instead: under a
+    // query that matches nothing (see `empty_note`). ctrl-u never had a place
+    // here either.
     h
 }
 
@@ -699,7 +732,7 @@ fn empty_note(
     if !query.is_empty() {
         lines.push(format!("Nothing matches {}", query));
         if search_hint {
-            lines.push("ctrl-t searches what was said in them too.".into());
+            lines.push("f3 (ctrl-t) searches what was said in them too.".into());
         }
         // Tab, because the past list is the last stop on the ring and the next
         // stop round lists every live session.
@@ -711,7 +744,7 @@ fn empty_note(
                 n
             )),
         }
-        lines.push("ctrl-u clears it.".into());
+        lines.push("f9 (ctrl-u) clears it.".into());
     } else if mode == Mode::Dead {
         lines.push("No past conversations have been found here yet.".into());
         lines.push("They are remembered as sessions come and go.".into());
@@ -2094,7 +2127,13 @@ pub fn run(src: Source) -> std::io::Result<Outcome> {
                 let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
                 let alt = k.modifiers.contains(KeyModifiers::ALT);
                 let shift = k.modifiers.contains(KeyModifiers::SHIFT);
-                match k.code {
+                // A function key arrives as the chord it stands in for, so every
+                // arm below serves both and neither can drift from the other.
+                let (code, ctrl) = match chord_of(k.code) {
+                    Some(c) => (KeyCode::Char(c), true),
+                    None => (k.code, ctrl),
+                };
+                match code {
                     // fzf aborts on all four of these, and abort is the one
                     // action worth having several ways to reach.
                     KeyCode::Esc => break,
@@ -2624,7 +2663,7 @@ mod tests {
         // a query nobody matches, which says what to press to undo it
         let q = text(empty_note(Mode::All, "zzz", false, false, true, false, 0));
         assert!(q.contains("Nothing matches zzz"), "{q}");
-        assert!(q.contains("ctrl-u"), "{q}");
+        assert!(q.contains("f9 (ctrl-u) clears it"), "{q}");
         assert!(!q.contains("ctrl-t"), "no search to offer: {q}");
         assert!(!q.contains("still open"), "no live hit to point at: {q}");
         // …and names ctrl-t when what was said is not being searched but could
@@ -2639,7 +2678,7 @@ mod tests {
             0,
         ));
         assert!(
-            hint.contains("ctrl-t searches what was said in them too"),
+            hint.contains("f3 (ctrl-t) searches what was said in them too"),
             "{hint}"
         );
         // …and points at the live list when the match is a session still open
@@ -2657,7 +2696,7 @@ mod tests {
             one.contains("A session still open in a pane matches it: Tab shows it."),
             "{one}"
         );
-        assert!(one.contains("ctrl-u"), "{one}");
+        assert!(one.contains("f9 (ctrl-u)"), "{one}");
         let two = text(empty_note(
             Mode::Dead,
             "https://x/13",
@@ -3435,16 +3474,47 @@ mod tests {
     #[test]
     fn the_header_advertises_only_bound_keys() {
         let bare = header(false, false, false, false, false);
-        assert!(!bare.contains("ctrl-x"));
+        assert!(!bare.contains("f7"));
         assert!(!bare.contains("resume"));
-        assert!(!bare.contains("ctrl-t"));
-        assert!(header(true, false, false, false, false).contains("ctrl-x"));
+        assert!(!bare.contains("f3"));
+        assert!(header(true, false, false, false, false).contains("f7: restart"));
         assert!(header(false, true, false, false, false).contains("enter: switch/resume"));
         assert!(header(false, false, true, true, false).contains("(on)"));
         assert!(!header(false, false, true, false, false).contains("(on)"));
-        // ctrl-s is bound on every list, so every header says it
-        assert!(bare.contains("ctrl-s: sort by date") && !bare.contains("(on)"));
-        assert!(header(false, false, false, false, true).contains("ctrl-s: sort by date (on)"));
+        // sort by date is bound on every list, so every header says it
+        assert!(bare.contains("f4: sort by date") && !bare.contains("(on)"));
+        assert!(header(false, false, false, false, true).contains("f4: sort by date (on)"));
+    }
+
+    /// Each function key is the chord it stands in for, and the header names no
+    /// function key that does nothing. F1 stays the tmux binding's.
+    #[test]
+    fn function_keys_stand_in_for_the_chords() {
+        let pairs = [
+            (2, '/'),
+            (3, 't'),
+            (4, 's'),
+            (5, 'r'),
+            (6, 'o'),
+            (7, 'x'),
+            (9, 'u'),
+        ];
+        for (n, c) in pairs {
+            assert_eq!(chord_of(KeyCode::F(n)), Some(c), "f{n}");
+        }
+        assert_eq!(chord_of(KeyCode::F(1)), None, "F1 opens the picker");
+        assert_eq!(chord_of(KeyCode::F(8)), None, "F8 is its own action");
+        assert_eq!(chord_of(KeyCode::Char('r')), None);
+
+        let full = header(true, true, true, false, false);
+        for n in 1..=12u8 {
+            if full.contains(&format!("f{n}:")) {
+                assert!(
+                    n == 8 || chord_of(KeyCode::F(n)).is_some(),
+                    "the header offers f{n}, which is unbound"
+                );
+            }
+        }
     }
 
     #[test]

@@ -665,8 +665,8 @@ Inside the picker:
 | key            | action                          |
 |----------------|---------------------------------|
 | type           | filter on what each row shows, and on [what was said inside each session](#searching-what-a-session-said) |
-| `Ctrl-t`       | stop searching what was said, or start again, in the list on screen |
-| `Ctrl-s`       | order [any list](#what-a-session-is-doing), the [past](#newest-first-or-best-match-first) one included, by when each session last said something, newest first |
+| `F3` / `Ctrl-t` | stop searching what was said, or start again, in the list on screen |
+| `F4` / `Ctrl-s` | order [any list](#what-a-session-is-doing), the [past](#newest-first-or-best-match-first) one included, by when each session last said something, newest first |
 | `↑` / `↓`      | move (wraps around at the ends) |
 | `Ctrl-j` / `Ctrl-k` | same, and `Ctrl-n` / `Ctrl-p` too |
 | `PgUp` / `PgDn`| move a screenful (stops at the ends, it does not wrap) |
@@ -677,17 +677,27 @@ Inside the picker:
 | `Enter`        | switch to the pane (and zoom it), or [reopen a past session in its own tool](#past-sessions) |
 | `Tab`          | cycle the list: all → waiting → working → idle → [background](#sessions-running-background-work) → [outdated](#sessions-running-outdated-code) → [every pane](#every-pane) → [past](#past-sessions) → all |
 | `Shift-Tab`    | …the same ring, backwards       |
-| `Ctrl-r`       | refresh the list now            |
-| `Ctrl-/`       | toggle the preview              |
-| `Ctrl-x`       | restart the highlighted claude session onto the installed version |
-| `Ctrl-o`       | [carry this conversation into a different agent](#carrying-a-conversation-into-another-agent) |
+| `F5` / `Ctrl-r` | refresh the list now           |
+| `F2` / `Ctrl-/` | toggle the preview             |
+| `F7` / `Ctrl-x` | restart the highlighted claude session onto the installed version |
+| `F6` / `Ctrl-o` | [carry this conversation into a different agent](#carrying-a-conversation-into-another-agent) |
 | `F8`           | restart every [outdated](#sessions-running-outdated-code) claude session, after showing the plan and asking, [background sessions no pane shows](#restarting-a-background-session) included |
 | `Ctrl-w`       | delete the last word of the query (`Alt-Backspace` too) |
 | `Ctrl-h`       | delete a character, as `Backspace` does |
-| `Ctrl-u`       | clear the query                 |
+| `F9` / `Ctrl-u` | clear the query                |
 | `Ctrl-l`       | repaint, for a screen something else wrote over |
 | `Shift-↑` / `Shift-↓` | scroll the preview |
 | `Esc`          | cancel (`Ctrl-c`, `Ctrl-g` and `Ctrl-q` too) |
+
+**Every action has a function key**, so a phone never needs its keyboard up to
+drive the picker. A client such as ConnectBot keeps `F1` to `F12`, the arrows,
+`Tab`, `Enter` and `Esc` on a key bar of its own, and the soft keyboard covers
+half the popup. Each function key is an alias of the chord beside it, not a
+second binding of the same action, so the two cannot drift apart, and the
+header names the function keys. The `Ctrl-o` menu takes `F1`, `F2` and so on for
+its entries as well as their numbers. In a popup every function key reaches the
+picker, even one your tmux binds in the root table, since tmux hands a popup all
+of its keys. A picker run inline in a pane loses any your tmux binds, `F1` first.
 
 `Ctrl-x` and `F8` are the picker's front end to [`taimux restart`](#taimux-restart),
 and a **yellow version** on a row is what says one applies: that session is

@@ -27,6 +27,10 @@ fn clear(out: &mut impl Write) {
 /// the same breath. Nothing anywhere said the pause had not happened.
 enum Pressed {
     Key(char),
+    /// A function key, by its number. Separate from `Key`, since it arrives as
+    /// an escape sequence whose first byte is ESC, which every prompt here
+    /// reads as "cancel".
+    F(u8),
     /// No `/dev/tty` to open, or it answered EOF or an error. **Nothing waited.**
     Unreadable,
 }
@@ -52,9 +56,14 @@ fn read_one_key() -> Pressed {
     };
     // Raw mode, or the read waits for a newline and "any key" becomes "Enter".
     let raw = crossterm::terminal::enable_raw_mode().is_ok();
-    let mut b = [0u8; 1];
+    // The whole key, not its first byte. A key that is a sequence (an arrow, a
+    // function key) is written to the terminal in one go, so one read takes
+    // all of it. Reading one byte took the ESC and left the rest for the
+    // picker, which typed it into the query: an F-key at a [Y/n] cancelled,
+    // then put `[19~` in the search box.
+    let mut b = [0u8; 64];
     let got = match tty.read(&mut b) {
-        Ok(1) => Pressed::Key(b[0] as char),
+        Ok(n) if n > 0 => decode_key(&b[..n]),
         // 0 is EOF and an Err is a terminal we cannot read; neither is a press.
         _ => Pressed::Unreadable,
     };
@@ -62,6 +71,42 @@ fn read_one_key() -> Pressed {
         let _ = crossterm::terminal::disable_raw_mode();
     }
     got
+}
+
+/// What one read of the terminal pressed: a function key if it is one, else
+/// its first byte, as it always was. A sequence that is not a function key
+/// (an arrow) therefore still reads as ESC, which every prompt here treats as
+/// "cancel".
+fn decode_key(bytes: &[u8]) -> Pressed {
+    match function_key(bytes) {
+        Some(n) => Pressed::F(n),
+        None => Pressed::Key(bytes[0] as char),
+    }
+}
+
+/// The number of the function key `bytes` starts with, unmodified.
+///
+/// F1 to F4 come as SS3 (`ESC O P` to `ESC O S`), which is what tmux sends a
+/// popup and xterm sends a shell. F5 up, and F1 to F4 on rxvt, come as
+/// `ESC [ <n> ~` with the gaps the VT220 left in the numbering. A function key
+/// held with a modifier (`ESC [ 15 ; 2 ~`) is not matched: nothing here asks
+/// for one, and reading shift-F5 as F5 would turn a modifier the user meant
+/// into a choice they did not.
+fn function_key(bytes: &[u8]) -> Option<u8> {
+    match bytes {
+        [0x1b, b'O', c @ b'P'..=b'S', ..] => Some(c - b'P' + 1),
+        [0x1b, b'[', rest @ ..] => {
+            let end = rest.iter().position(|&c| c == b'~')?;
+            let n: u8 = std::str::from_utf8(&rest[..end]).ok()?.parse().ok()?;
+            match n {
+                11..=15 => Some(n - 10),
+                17..=21 => Some(n - 11),
+                23 | 24 => Some(n - 12),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Report a child that could not be started, and hold the screen while it is
@@ -324,6 +369,9 @@ pub fn restart_one(exe: &str, pane: &str) {
     // and the two want very different things done about them.
     let go = match read_one_key() {
         Pressed::Key(c) => restart::confirm_yes(&c.to_string()),
+        // Only Enter and y say yes. F8 pressed twice would be a quicker yes to
+        // a sweep, and a far too easy one.
+        Pressed::F(_) => false,
         Pressed::Unreadable => {
             print!("\r\n  (no readable terminal to answer on, so nothing was restarted)");
             false
@@ -392,6 +440,9 @@ pub fn sweep(exe: &str) {
     // and the two want very different things done about them.
     let go = match read_one_key() {
         Pressed::Key(c) => restart::confirm_yes(&c.to_string()),
+        // Only Enter and y say yes. F8 pressed twice would be a quicker yes to
+        // a sweep, and a far too easy one.
+        Pressed::F(_) => false,
         Pressed::Unreadable => {
             print!("\r\n  (no readable terminal to answer on, so nothing was restarted)");
             false
@@ -669,16 +720,21 @@ pub fn handoff_one(pane: &str) {
             way.says(*t == from)
         );
     }
-    println!("\n  Anything else cancels.");
+    println!("\n  F1, F2 and so on pick them too. Anything else cancels.");
     let _ = out.flush();
 
-    let Pressed::Key(c) = read_one_key() else {
-        println!("\r\n  (no readable terminal to ask on)");
-        return;
+    let n = match read_one_key() {
+        Pressed::Key(c) => c.to_digit(10),
+        // The function key of the same number, so the menu can be answered from
+        // a phone's key bar with the keyboard down, as the picker that opened
+        // it can be.
+        Pressed::F(n) => Some(n as u32),
+        Pressed::Unreadable => {
+            println!("\r\n  (no readable terminal to ask on)");
+            return;
+        }
     };
-    let Some((target, way)) = c
-        .to_digit(10)
-        .and_then(|n| entries.get((n as usize).wrapping_sub(1)).copied())
+    let Some((target, way)) = n.and_then(|n| entries.get((n as usize).wrapping_sub(1)).copied())
     else {
         return; // anything that is not one of the offered numbers cancels
     };
@@ -762,6 +818,39 @@ pub fn handoff_one(pane: &str) {
 
 #[cfg(test)]
 mod tests {
+
+    /// A function key reads as its number, whichever of the two encodings it
+    /// arrives in, and anything else as its first byte, as before.
+    #[test]
+    fn a_read_decodes_function_keys_and_keeps_the_rest() {
+        use super::{decode_key, Pressed};
+        let f = |b: &[u8]| match decode_key(b) {
+            Pressed::F(n) => Some(n),
+            _ => None,
+        };
+        // tmux hands a popup F1 to F4 as SS3 and the rest as CSI ~, measured
+        assert_eq!(f(b"\x1bOP"), Some(1));
+        assert_eq!(f(b"\x1bOS"), Some(4));
+        assert_eq!(f(b"\x1b[15~"), Some(5));
+        assert_eq!(f(b"\x1b[17~"), Some(6));
+        assert_eq!(f(b"\x1b[19~"), Some(8));
+        assert_eq!(f(b"\x1b[21~"), Some(10));
+        assert_eq!(f(b"\x1b[24~"), Some(12));
+        // rxvt's F1, and the gaps in the numbering are not keys
+        assert_eq!(f(b"\x1b[11~"), Some(1));
+        assert_eq!(f(b"\x1b[16~"), None);
+        assert_eq!(f(b"\x1b[22~"), None);
+        // a modifier is not dropped on the floor
+        assert_eq!(f(b"\x1b[15;2~"), None);
+        assert_eq!(f(b"\x1b[1;2P"), None);
+        // the rest is its first byte: an arrow and Esc still cancel, Enter and
+        // y still answer yes, and a pasted line is one key, not a line
+        assert!(matches!(decode_key(b"\x1b[A"), Pressed::Key('\x1b')));
+        assert!(matches!(decode_key(b"\x1b"), Pressed::Key('\x1b')));
+        assert!(matches!(decode_key(b"\r"), Pressed::Key('\r')));
+        assert!(matches!(decode_key(b"yes\r"), Pressed::Key('y')));
+        assert!(matches!(decode_key(b"3"), Pressed::Key('3')));
+    }
 
     /// A detached job must not hold the terminal it was detached from.
     ///
