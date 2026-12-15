@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.29.0](https://github.com/pdecat/taimux/compare/v0.28.2...v0.29.0) (2026-12-15)
+
+
+### Features
+
+* every picker action has a function key, for a phone's key bar ([81d521b](https://github.com/pdecat/taimux/commit/81d521be6ce0e79c9bed201688cbad6bdbe86275))
+
 ## [0.28.2](https://github.com/pdecat/taimux/compare/v0.28.1...v0.28.2) (2026-12-14)
 
 
