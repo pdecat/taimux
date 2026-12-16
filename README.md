@@ -193,9 +193,9 @@ same reason the transcript is read back as far as its last turn, up to 8 MB,
 when its last 64 KB hold none: every resume appends a few KB of bookkeeping with
 no timestamp, so a session restarted often enough has nothing else there, and
 reading only that far put it at the top of the list after every restart. A
-pane that only shows a background session (`claude attach <id>`, or one whose
-conversation was moved into the background) is dated by that session's own
-transcript: an attach client writes no hook line, and without that it went out
+pane that only shows a background session (`claude attach <id>`, agent view
+itself as `claude agents`, or one whose conversation was moved into the
+background) is dated by that session's own transcript: an attach client writes no hook line, and without that it went out
 with no date and sank under sessions idle for days. Only claude reports it, so
 a session of any other agent keeps its place after every dated one, as does one
 on a host whose taimux predates the field. The
@@ -262,7 +262,16 @@ does:
   Claude Code draws on the rule above the prompt box is that of the session
   shown, and a running background session of that name is the one read. A name
   Claude Code derived itself (`renovate-90`) is not drawn, so a pane showing one
-  of those is read as showing where its conversation went.
+  of those is read as showing where its conversation went. While a dialog (a
+  question, a permission prompt) takes the box's place, the named rule is the
+  last line on screen, under it, and is read there.
+- **Agent view itself is read by its screen.** A pane running `claude agents`
+  writes no file at all and shows whichever background session was last picked
+  off its list, so it is read the way a parked pane is: by the name on its
+  screen. Read by its own file, it was no session, and one working in plain
+  sight went out with no date and sank to the bottom of the by-date list
+  (2.1.348). A pane showing the list itself, or a session whose name is not
+  drawn, shows no session.
 - **An unfamiliar file is asked about the documented way.** The file is not an
   interface Claude Code documents; `claude agents --json` is, and reads the same
   store. So a file this does not recognise, one with no `status` in it, is looked

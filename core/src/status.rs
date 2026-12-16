@@ -236,11 +236,21 @@ fn read_in(
     screen: &dyn Fn() -> String,
     cli: &dyn Fn(i32) -> Option<Own>,
 ) -> Option<Own> {
+    let argv = argv();
     // An attach pane shows the session it names, whatever its own file says.
     // Since 2.1.299 the attach client writes one too, with no status in it, which
     // sent every such pane to the CLI, where it is listed with no status either.
-    if let Some(id) = crate::conv::attach_id(&argv()) {
+    if let Some(id) = crate::conv::attach_id(&argv) {
         return attached_to(&id, dir, Via::Attached);
+    }
+    // Agent view started as such, `claude agents`, writes no file at all, and
+    // shows whichever background session was last picked off its list. Only the
+    // screen says which, as for a pane whose conversation moved away. Read off
+    // its own file, it was no session: pdecatlttd's agent view pane on 2.1.348,
+    // working in plain sight, went out with no date and sank to the bottom of
+    // the by-date list, under sessions idle for six weeks.
+    if crate::conv::agent_view(&argv) {
+        return shown(dir, screen);
     }
     let Ok(text) = std::fs::read_to_string(dir.join(format!("{}.json", pid))) else {
         return None;
@@ -280,11 +290,15 @@ fn read_in(
 /// retired five minutes later, and it had been attached to another one since.
 fn away(next: &str, dir: &Path, screen: &dyn Fn() -> String) -> Option<Own> {
     let moved = attached_to(next, dir, Via::MovedTo);
-    let shown = crate::state::box_label(&screen()).and_then(|l| named(&l, dir));
-    match shown {
+    match shown(dir, screen) {
         Some(s) if moved.as_ref().is_none_or(|m| m.pid != s.pid) => Some(s),
         _ => moved,
     }
+}
+
+/// The one background session whose name agent view draws on this screen.
+fn shown(dir: &Path, screen: &dyn Fn() -> String) -> Option<Own> {
+    crate::state::box_label(&screen()).and_then(|l| named(&l, dir))
 }
 
 /// Where the conversation went, when it is no longer this process's to report.
@@ -925,6 +939,61 @@ mod tests {
         let _ = worker.wait();
         std::env::remove_var("CLAUDE_CONFIG_DIR");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `claude agents` started as such: no file of its own, ever, and the
+    /// session it shows is the one its screen names.
+    #[test]
+    fn an_agent_view_pane_reads_the_session_on_its_screen() {
+        let _guard = crate::env::ENV_LOCK.lock().unwrap();
+        let d = tmp("agents");
+        let (pid, start) = me();
+        let bg = file(pid, &start, "waiting", None)
+            .replace("8a011e50-0f0d-437c-86e0-3a7b7abca2d3", "59f072db-a67d")
+            .replace(
+                "\"kind\":\"interactive\"",
+                "\"kind\":\"bg\",\"jobId\":\"59f072db\",\"name\":\"claranet-ai: litellm-upgrade-plan\"",
+            );
+        std::fs::write(d.join(format!("{pid}.json")), bg).unwrap();
+        let argv = |a: &'static [&'static str]| move || a.iter().map(|s| s.to_string()).collect();
+        let shows = |s: &'static str| move || s.to_string();
+        let agents = argv(&["/home/u/.local/bin/claude", "agents"]);
+        // at its prompt box
+        let o = read_in(
+            &d,
+            9_999_999,
+            &agents,
+            &shows("● done\n──── claranet-ai: litellm-upgrade-plan ─\n❯ \n────\n"),
+            &no_cli,
+        )
+        .expect("the session on screen");
+        assert_eq!(
+            (o.via, o.pid, o.job.as_str()),
+            (Via::Shown, pid, "59f072db")
+        );
+        assert_eq!(o.state(), Some(State::Input));
+        // under a question, which takes the box's place
+        let asking = shows(
+            "    5. [ ] Type something else\n\n  ↑/↓ to navigate · esc to cancel\n\
+             ──── claranet-ai: litellm-upgrade-plan ─\n",
+        );
+        assert_eq!(
+            read_in(&d, 9_999_999, &agents, &asking, &no_cli).map(|o| o.pid),
+            Some(pid)
+        );
+        // its own list, a name no background session has, and the listing
+        // taimux runs itself: nothing to go on
+        for (a, s) in [
+            (agents, "  ↑/↓ to select\n"),
+            (agents, "──── billing: other ─\n❯ \n"),
+            (
+                argv(&["claude", "agents", "--json"]),
+                "──── claranet-ai: litellm-upgrade-plan ─\n❯ \n",
+            ),
+        ] {
+            assert_eq!(read_in(&d, 9_999_999, &a, &shows(s), &no_cli), None, "{s}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// The pane that motivated reading `parkedJobId` (poulpy, 2.1.332): a

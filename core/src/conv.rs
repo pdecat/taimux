@@ -135,6 +135,14 @@ pub fn attach_id(argv: &[String]) -> Option<String> {
     from_argv(argv).0
 }
 
+/// Whether an argv is agent view itself, `claude agents`: the client that can
+/// be attached to any background session off its list, and so holds none of
+/// its own. Only as the first argument, the way `attach` is read, and never
+/// `--json`, the listing that draws nothing and that taimux runs itself.
+pub fn agent_view(argv: &[String]) -> bool {
+    argv.get(1).is_some_and(|a| a == "agents") && !argv[2..].iter().any(|a| a == "--json")
+}
+
 /// The transcript this pane's session is writing to, or None.
 ///
 /// `cwd` is claude's own working directory, and the pane map is only trusted

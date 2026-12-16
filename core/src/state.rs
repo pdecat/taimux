@@ -125,10 +125,19 @@ pub fn live_box(lines: &[&str]) -> Option<usize> {
 /// or None for a bare rule, which is what a session whose name Claude Code
 /// derived itself draws. One too long for the pane comes back as drawn, cut
 /// short with `…`.
+///
+/// A dialog (a question, a permission prompt) takes the box's place, and the
+/// named rule is then the last line on screen, under it: found on an agent
+/// view pane on 2.1.348 holding a question, which read as showing no session.
+/// A scrolled viewport ends on its `(ctrl+End)` line, not a rule, so it still
+/// names nothing.
 pub fn box_label(screen: &str) -> Option<String> {
     let lines: Vec<&str> = screen.lines().collect();
-    let at = live_box(&lines)?;
-    let rule = lines[..at].iter().rev().find(|l| !l.trim().is_empty())?;
+    let last = || lines.iter().rev().find(|l| !l.trim().is_empty());
+    let rule = match live_box(&lines) {
+        Some(at) => lines[..at].iter().rev().find(|l| !l.trim().is_empty())?,
+        None => last().filter(|l| is_rule(l))?,
+    };
     let label = rule.trim().trim_matches('─').trim();
     (!label.is_empty()).then(|| label.to_string())
 }
@@ -570,6 +579,20 @@ mod tests {
         // a derived name is not drawn, and a scrolled viewport has no box
         assert_eq!(box_label(&at_prompt("● done")), None);
         assert_eq!(box_label("● done\n❯ sent earlier\n"), None);
+        // a dialog in the box's place leaves the named rule under it, last
+        let asking =
+            "  ↑/↓ to navigate · esc to cancel\n──── claranet-ai: litellm-upgrade-plan ─\n\n";
+        assert_eq!(
+            box_label(asking).as_deref(),
+            Some("claranet-ai: litellm-upgrade-plan")
+        );
+        // …but a bare rule there names nothing, and neither does a viewport
+        // scrolled up, whatever rule it shows above its last line
+        assert_eq!(box_label("  esc to cancel\n────────\n"), None);
+        assert_eq!(
+            box_label("──── billing: accounts ─\n  Jump to bottom (ctrl+End) ↓\n"),
+            None
+        );
     }
 
     #[test]
