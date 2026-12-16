@@ -446,16 +446,20 @@ your place in the list, so sessions that start or finish appear and disappear on
 their own (the border reads `· live`).
 
 **Pressed from a pane that is not an agent session**, which is what `F1` from a
-shell is, there is no `●` row to open on, and the cursor goes to the session
-nearest to where you are rather than to the top of the list. Nearest means the
-working directory first: the session in the same directory, else the one closest
+shell is, there is no `●` row to open on. Sorted
+[by date](#what-a-session-is-doing), as every list opens, the cursor goes to the
+newest session, the top row: the one you left last. Opened in tmux order
+(`TAIMUX_BY_DATE=0`), it goes to the session nearest to where you are rather
+than to the top row, which is only whichever session tmux happens to list
+first. Nearest means the working directory first: the session in the same directory, else the one closest
 to it in the tree, counting a subdirectory of where you are before the parent of
 it (the parent is often just where several unrelated projects happen to live).
 Only where the directory cannot separate two sessions does the tmux list decide,
 and then it is the nearer pane: the same session before another one, the nearer
-window inside it, and this machine before another host. So `F1` from a shell in a
-project lands on that project's session, and `F1` from somewhere unrelated lands
-next door instead of wherever the scan happened to start.
+window inside it, and this machine before another host. So in tmux order `F1`
+from a shell in a project lands on that project's session, and `F1` from
+somewhere unrelated lands next door instead of wherever the scan happened to
+start.
 
 ## Supported agents
 

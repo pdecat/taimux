@@ -1575,7 +1575,10 @@ section "F1 from a pane with no agent: where the cursor opens"
 # fall to, and not the nearest pane either, which is the session after it. The
 # second opens somewhere with nothing in common with any of them, which is the
 # case where the directory says nothing at all and the tmux list decides, and
-# its answer is the nearest pane rather than the top of the list again.
+# its answer is the nearest pane rather than the top of the list again. Both in
+# tmux order, TAIMUX_BY_DATE=0: by date, the third opens on the top row, the
+# newest session, even in the middle session's directory. None of these fake
+# agents can say when it last spoke, so the top row is the first tmux lists.
 NSOCK="taimux-neartest-$$"
 ntmux() { tmux -f /dev/null -L "$NSOCK" "$@"; }
 if [ ! -x "$KBIN" ]; then
@@ -1589,6 +1592,7 @@ else
   cp "${BASH:-/bin/bash}" "$NT/bin/claude"
   nagent="$NT/bin/claude -c 'while :; do sleep 1; done'"
   npick="TAIMUX_SEARCH=0 TAIMUX_SESSIONS=0 TAIMUX_REMOTE=0 XDG_RUNTIME_DIR=$NT/run $KBIN pick"
+  npick_tmux="TAIMUX_BY_DATE=0 $npick"
   # Which session the cursor is on, by the directory its row shows. The path
   # column is the last two components of it, which is what tells the two apart.
   ncursor() {   # $1 = the window the picker is in
@@ -1618,11 +1622,14 @@ else
   # current window, and a picker opened with `-d` is handed the pane of whatever
   # window was in front instead. That pane is one of the agents, which has a row,
   # so the cursor lands on it and both runs below pass while proving nothing.
-  ntmux new-window -t near -c "$NT/tree/web" "$npick" 2>/dev/null
+  ntmux new-window -t near -c "$NT/tree/web" "$npick_tmux" 2>/dev/null
   nexpect "the cursor opens on the session in the same directory" 3 "tree/web"
 
-  ntmux new-window -t near -c "$NT/elsewhere" "$npick" 2>/dev/null
+  ntmux new-window -t near -c "$NT/elsewhere" "$npick_tmux" 2>/dev/null
   nexpect "…and on the nearest pane when no session shares it"    4 "tree/api"
+
+  ntmux new-window -t near -c "$NT/tree/web" "$npick" 2>/dev/null
+  nexpect "by date, on the newest session instead, the top row"   5 "tree/other"
 
   ntmux kill-server 2>/dev/null
   pkill -f "$NT/bin/claude" 2>/dev/null

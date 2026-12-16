@@ -1720,13 +1720,24 @@ impl App {
 
     /// Where the first scan puts the cursor: on the pane the picker was opened
     /// from, and when that pane is not an agent session at all, which is what F1
-    /// from a shell is, on the row nearest to where it is.
+    /// from a shell is, on the newest session by date, else on the row nearest
+    /// to where it is.
+    ///
+    /// By date, the newest session is the top row, and it is the answer to the
+    /// question that order is on for: which session did I leave last. Nearest
+    /// stays the answer in tmux order, where the top row is whichever session
+    /// tmux lists first, which is to say none in particular.
     ///
     /// Not on the past list. A scan that lands there is one Tab was pressed
     /// ahead of, its rows are not on screen, and moving the cursor anyway is a
     /// jump through a list the scan has nothing to do with.
     fn open_on(&mut self, id: &str) {
-        if self.mode != Mode::Dead && !self.focus(id) {
+        if self.mode == Mode::Dead || self.focus(id) {
+            return;
+        }
+        if self.dated() {
+            self.sel = 0;
+        } else {
             self.focus_nearest();
         }
     }
@@ -3382,6 +3393,41 @@ mod tests {
         assert!(a.searching(), "ctrl-t on a live list again");
         a.step_mode(true);
         assert!(!a.searching(), "…leaves the past list off, as it was left");
+    }
+
+    /// The TREE again, each session saying when it last spoke: the notes the
+    /// newest, the web one, nearest `/h/proj/web`, older, and `proj` unable to
+    /// say.
+    const TREE_DATED: &str = "%1\tw:1.1\t/h/notes\tclaude\t1\tidle\t-\tnotes\t9000\n\
+                              %2\tw:2.1\t/h/proj/web\tclaude\t1\tidle\t-\tweb\t3000\n\
+                              %3\tw:3.1\t/h/proj/web/docs\tclaude\t1\tidle\t-\tdocs\t2000\n\
+                              %4\tw:4.1\t/h/proj\tclaude\t1\tidle\t-\tproj\t-";
+
+    /// By date, F1 from a shell opens on the newest session, the top row, and
+    /// not on the one nearest the shell's directory: the order is on to answer
+    /// which session was left last.
+    #[test]
+    fn by_date_a_pane_with_no_agent_opens_on_the_newest_session() {
+        let mut a = app(TREE_DATED);
+        a.by_date = true;
+        a.rebuild();
+        a.src.cur_cwd = "/h/proj/web".into();
+        a.src.cur_target = "z:1.1".into();
+        a.open_on("%404");
+        assert_eq!(
+            on(&a),
+            "%1",
+            "the notes spoke last, the web one is only nearest"
+        );
+        // the pane's own session still wins when it has one
+        a.open_on("%3");
+        assert_eq!(on(&a), "%3");
+        // in tmux order it is the nearest, as before
+        let mut b = app(TREE_DATED);
+        b.src.cur_cwd = "/h/proj/web".into();
+        b.src.cur_target = "z:1.1".into();
+        b.open_on("%404");
+        assert_eq!(on(&b), "%2");
     }
 
     /// The first scan places the cursor by the pane the picker was opened from,
