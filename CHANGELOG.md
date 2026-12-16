@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.1](https://github.com/pdecat/taimux/compare/v0.31.0...v0.31.1) (2026-12-16)
+
+
+### Bug fixes
+
+* an agent view pane is dated by the session on its screen ([0804ff0](https://github.com/pdecat/taimux/commit/0804ff0f1d9a290db3278b69f200cf5fa2544d03))
+
 ## [0.31.0](https://github.com/pdecat/taimux/compare/v0.30.0...v0.31.0) (2026-12-16)
 
 
