@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.0](https://github.com/pdecat/taimux/compare/v0.30.0...v0.31.0) (2026-12-16)
+
+
+### Features
+
+* a pane with no session opens the picker on the newest one by date ([d3acc48](https://github.com/pdecat/taimux/commit/d3acc48178183ebdc51b4bc9d679e9c5733cbbce))
+
 ## [0.30.0](https://github.com/pdecat/taimux/compare/v0.29.0...v0.30.0) (2026-12-16)
 
 
