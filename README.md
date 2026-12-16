@@ -179,11 +179,14 @@ The ring is short enough that the list you want is as often the one behind you a
 the one ahead, and overshooting the waiting list by one press used to cost four
 more to come back to it.
 
-**Ctrl-s** puts the list on screen in the order its sessions last said
-something, newest first, and the border says `by date` while it is on: on the
-idle list the session you left waiting a minute ago comes first, the one
-forgotten since yesterday last. It is bound on every list, one switch for all of
-them that stays on through `Tab`. "Last said something" is the newest turn in the
+Every list opens **by date**, in the order its sessions last said something,
+newest first, and the border says `by date` while it is on: on the idle list the
+session you left waiting a minute ago comes first, the one forgotten since
+yesterday last. **Ctrl-s** (`F4`) puts the list back in the order it came in,
+tmux order on the live lists, and a second press sorts it again. It is bound on
+every list, one switch for all of them that holds through `Tab`. Set
+`TAIMUX_BY_DATE=0` (in the environment, or the keybinding) to open in tmux order
+instead, with `Ctrl-s` still there to sort. "Last said something" is the newest turn in the
 session's transcript, its last message, and not when its hook line was written,
 because a resumed session rewrites that line with nothing said at all. For the
 same reason the transcript is read back as far as its last turn, up to 8 MB,
@@ -195,8 +198,8 @@ conversation was moved into the background) is dated by that session's own
 transcript: an attach client writes no hook line, and without that it went out
 with no date and sank under sessions idle for days. Only claude reports it, so
 a session of any other agent keeps its place after every dated one, as does one
-on a host whose taimux predates the field. The same key
-sorts the [past list](#newest-first-or-best-match-first) by date, and a query
+on a host whose taimux predates the field. The
+[past list](#newest-first-or-best-match-first) opens by date too, and a query
 keeps the order it sets.
 
 The border label names the list you are looking at, and the mode is kept across a
@@ -400,7 +403,7 @@ so far.
 
 When a row reads wrong, `taimux state <pane>` prints every input behind it: the
 hook line and its age, the newest turn record in the transcript, when the session
-last said something (what `Ctrl-s` sorts the lists on), what the screen
+last said something (what the lists are sorted by date on), what the screen
 shows, and what those come to:
 
 ```
@@ -666,7 +669,7 @@ Inside the picker:
 |----------------|---------------------------------|
 | type           | filter on what each row shows, and on [what was said inside each session](#searching-what-a-session-said) |
 | `F3` / `Ctrl-t` | stop searching what was said, or start again, in the list on screen |
-| `F4` / `Ctrl-s` | order [any list](#what-a-session-is-doing), the [past](#newest-first-or-best-match-first) one included, by when each session last said something, newest first |
+| `F4` / `Ctrl-s` | switch [any list](#what-a-session-is-doing), the [past](#newest-first-or-best-match-first) one included, between newest first by when each session last said something (how it opens, unless `TAIMUX_BY_DATE=0`) and its own order |
 | `↑` / `↓`      | move (wraps around at the ends) |
 | `Ctrl-j` / `Ctrl-k` | same, and `Ctrl-n` / `Ctrl-p` too |
 | `PgUp` / `PgDn`| move a screenful (stops at the ends, it does not wrap) |
@@ -1214,17 +1217,17 @@ Tuesday is what was said, not where it ran.
 
 ### Newest first, or best match first
 
-The list opens **newest first**. Typing ranks what it keeps **best match
-first**, the way every other list does, and on this one that scatters the
-matches across the months: search for a word from last week and the
-conversation you want can sit under older ones that happen to match it more
-tightly.
+The list opens **newest first**, and typing keeps what it matches in date
+order, since every list opens [by date](#what-a-session-is-doing). Ranking the
+matches **best match first** instead, the way fzf does, scatters them across
+the months on this list: search for a word from last week and the conversation
+you want can sit under older ones that happen to match it more tightly.
 
-**`Ctrl-s`** keeps the matches in date order instead, and the border says
-`by date` while it is on. It is the same key, and the same switch, as on the
-[live lists](#what-a-session-is-doing), so it stays on through `Tab`. The cursor
-stays on the conversation it was on, so a second press puts you back exactly
-where the first one started.
+**`Ctrl-s`** ranks them best match first anyway, and the border stops saying
+`by date`. It is the same key, and the same switch, as on the
+[live lists](#what-a-session-is-doing), so it holds through `Tab`, and
+`TAIMUX_BY_DATE=0` opens with it off. The cursor stays on the conversation it
+was on, so a second press puts you back exactly where the first one started.
 
 It is **not** "leave every match where it stands", which is what fzf's
 `--no-sort` does and what was tried first. The ranking was doing a second job
@@ -1607,7 +1610,7 @@ ssh'd into each other) possible, and it simply cannot.
 Being the wire format, it also keeps its shape. A picker keeps only rows of the
 fields it knows and says "its taimux answers in another format" for the rest, so
 `list` prints the eight every taimux reads, the ninth, when each session last
-said something (what `Ctrl-s` sorts the lists on), only to a picker that asks
+said something (what the lists are sorted by date on), only to a picker that asks
 with `list --since`, and the tenth, whether a finished turn left work in flight
 (what the [background stop](#sessions-running-background-work) lists), only to
 one that asks with `--background`. `--panes` is asked the same way, and adds a

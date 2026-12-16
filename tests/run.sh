@@ -1302,14 +1302,15 @@ FEED
 fi
 
 # ============================================================================
-section "the past list by date: ctrl-s keeps a query's matches newest first"
+section "the past list by date: a query's matches stay newest first"
 # ============================================================================
 # A query ranks what it keeps best match first, which on the past list scatters
-# the matches across the months; ctrl-s keeps them in the order the list arrives
-# in, newest first, with the rows that only match loosely still at the bottom.
-# Driven in a real terminal for the reason the section above gives, that an
-# unbound key fails silently, and for one of its own: ctrl-s is also XOFF, so
-# this is what proves it reaches the picker as a key at all.
+# the matches across the months; by date, which every picker opens on, keeps
+# them in the order the list arrives in, newest first, with the rows that only
+# match loosely still at the bottom. Driven in a real terminal for the reason
+# the section above gives, that an unbound key fails silently, and for one of
+# its own: ctrl-s is also XOFF, so this is what proves it reaches the picker as
+# a key at all. TAIMUX_BY_DATE=0 opens best match first instead.
 PSOCK="taimux-pasttest-$$"
 ptmux() { tmux -f /dev/null -L "$PSOCK" "$@"; }
 if [ ! -x "$KBIN" ]; then
@@ -1351,47 +1352,67 @@ else
     return 1
   }
   pexpect() { if pwait "$2"; then ok "$1"; else no "$1" "expected [$2] got [$(porder)]"; fi; }
+  pstart() {  # $1 = extra environment -> a picker on the past list
+    ptmux new-session -d -x 120 -y 24 \
+      "$1 TAIMUX_SELF=$PT/none TAIMUX_SEARCH=0 TAIMUX_SESSIONS=1 TAIMUX_REMOTE=0 \
+       XDG_RUNTIME_DIR=$PT/run $KBIN tui >$PT/chosen 2>$PT/err" 2>/dev/null
+    # Up, with its first scan in, before any key is sent.
+    local n=0
+    while [ "$n" -lt 60 ] && ! pscreen | grep -q 'No agent sessions'; do n=$((n+1)); sleep 0.05; done
+    ptmux send-keys BTab 2>/dev/null
+  }
+  pstop() {
+    ptmux send-keys Escape 2>/dev/null
+    local n=0
+    while [ "$n" -lt 60 ] && ptmux has-session 2>/dev/null; do n=$((n+1)); sleep 0.05; done
+    eq "…and it chose nothing"              "" "$(cat "$PT/chosen" 2>/dev/null)"
+    eq "…and said nothing on stderr"        "" "$(cat "$PT/err" 2>/dev/null)"
+    ptmux kill-server 2>/dev/null
+  }
 
-  ptmux new-session -d -x 120 -y 24 \
-    "TAIMUX_SELF=$PT/none TAIMUX_SEARCH=0 TAIMUX_SESSIONS=1 TAIMUX_REMOTE=0 \
-     XDG_RUNTIME_DIR=$PT/run $KBIN tui >$PT/chosen 2>$PT/err" 2>/dev/null
-  # Up, with its first scan in, before any key is sent.
-  n=0; while [ "$n" -lt 60 ] && ! pscreen | grep -q 'No agent sessions'; do n=$((n+1)); sleep 0.05; done
-  ptmux send-keys BTab 2>/dev/null
+  pstart ""
   pexpect "the past list opens newest first"   "trial,restart,apple,cherry"
-  has   "…and offers it there, as f4"       "$(pscreen | sed -n '3p')" "f4: sort by date"
+  has   "…by date, as every picker opens"   "$(pscreen | sed -n '1p')" "by date"
+  has   "…and the header says it is on, as f4" "$(pscreen | sed -n '3p')" "f4: sort by date (on)"
   ptmux send-keys 'tart' 2>/dev/null
-  pexpect "a query ranks the word start first" "cherry,restart,trial"
-  ptmux send-keys C-s 2>/dev/null
-  pexpect "ctrl-s puts the rows that say it newest first, the loose one last" \
+  pexpect "a query keeps the rows that say it newest first, the loose one last" \
           "restart,cherry,trial"
-  has   "…the border says so"               "$(pscreen | sed -n '1p')" "by date"
-  has   "…and so does the header"           "$(pscreen | sed -n '3p')" "sort by date (on)"
-  has   "…with the cursor still on its conversation" "$(pscreen | grep '▶')" "cherry tart"
   ptmux send-keys C-s 2>/dev/null
-  pexpect "a second press ranks them again"    "cherry,restart,trial"
-  hasnt "…and the border stops saying so"   "$(pscreen | sed -n '1p')" "by date"
-  # On to a live list, which sorts by date too, and the switch is still off.
+  pexpect "ctrl-s ranks them best match first" "cherry,restart,trial"
+  hasnt "…the border stops saying by date"  "$(pscreen | sed -n '1p')" "by date"
+  hasnt "…and so does the header"           "$(pscreen | sed -n '3p')" "sort by date (on)"
+  has   "…with the cursor still on its conversation" "$(pscreen | grep '▶')" "restart the ledger"
+  ptmux send-keys C-s 2>/dev/null
+  pexpect "a second press puts them back by date" "restart,cherry,trial"
+  has   "…and the border says so again"     "$(pscreen | sed -n '1p')" "by date"
+  # On to a live list, which sorts by date too, and the switch is still on.
   ptmux send-keys Tab 2>/dev/null
   n=0; while [ "$n" -lt 60 ] && pscreen | sed -n '1p' | grep -q 'past sessions'; do n=$((n+1)); sleep 0.05; done
-  has   "a live list offers it too"        "$(pscreen | sed -n '3p')" "f4: sort by date"
-  hasnt "…still off"                       "$(pscreen | sed -n '3p')" "sort by date (on)"
-  ptmux send-keys Escape 2>/dev/null
-  n=0; while [ "$n" -lt 60 ] && ptmux has-session 2>/dev/null; do n=$((n+1)); sleep 0.05; done
-  eq "…and it chose nothing"                "" "$(cat "$PT/chosen" 2>/dev/null)"
-  eq "…and said nothing on stderr"          "" "$(cat "$PT/err" 2>/dev/null)"
-  ptmux kill-server 2>/dev/null
+  has   "a live list is still by date"      "$(pscreen | sed -n '3p')" "sort by date (on)"
+  pstop
+
+  # The opt-out: the same picker opens best match first, with the key still bound.
+  pstart "TAIMUX_BY_DATE=0"
+  pexpect "TAIMUX_BY_DATE=0: the past list still arrives newest first" "trial,restart,apple,cherry"
+  hasnt "…but not by date"                  "$(pscreen | sed -n '1p')" "by date"
+  has   "…and f4 is still offered"          "$(pscreen | sed -n '3p')" "f4: sort by date"
+  hasnt "…switched off"                     "$(pscreen | sed -n '3p')" "sort by date (on)"
+  ptmux send-keys 'tart' 2>/dev/null
+  pexpect "…so a query ranks the word start first" "cherry,restart,trial"
+  ptmux send-keys C-s 2>/dev/null
+  pexpect "…and ctrl-s still sorts by date"  "restart,cherry,trial"
+  pstop
 fi
 
 # ============================================================================
-section "the live lists by date: ctrl-s orders them by the last message"
+section "the live lists by date: they open ordered by the last message"
 # ============================================================================
-# The live lists come in tmux order. Ctrl-s puts the one on screen in the order
-# its sessions last said something, newest first, which is the question an idle
-# list gets looked at with: which of these did I leave waiting most recently.
-# It is one switch for every list, so it rides the Tab. The feed answers nine
-# fields, the way the local scan does, and one row says `-` for an agent that
-# cannot say.
+# The live lists come in tmux order, and open in the order their sessions last
+# said something, newest first, which is the question an idle list gets looked
+# at with: which of these did I leave waiting most recently. Ctrl-s puts tmux
+# order back. It is one switch for every list, so it rides the Tab. The feed
+# answers nine fields, the way the local scan does, and one row says `-` for an
+# agent that cannot say.
 ISOCK="taimux-idletest-$$"
 itmux() { tmux -f /dev/null -L "$ISOCK" "$@"; }
 if [ ! -x "$KBIN" ]; then
@@ -1431,22 +1452,23 @@ IFEED
   itmux new-session -d -x 120 -y 24 \
     "TAIMUX_SELF=$IT/feed TAIMUX_SEARCH=0 TAIMUX_SESSIONS=0 TAIMUX_REMOTE=0 \
      XDG_RUNTIME_DIR=$IT/run $KBIN tui >$IT/chosen 2>$IT/err" 2>/dev/null
-  iexpect "the picker opens on every session, in tmux order" "apple,banana,cherry,date,elder"
-  has   "…and offers it there, as f4"       "$(iscreen | sed -n '3p')" "f4: sort by date"
-  itmux send-keys C-s 2>/dev/null
-  iexpect "ctrl-s orders them by the last message, the one that cannot say last" \
+  iexpect "the picker opens on every session by the last message, the one that cannot say last" \
           "elder,banana,date,apple,cherry"
   has   "…the border says so"               "$(iscreen | sed -n '1p')" "by date"
+  has   "…and the header offers it, as f4"  "$(iscreen | sed -n '3p')" "f4: sort by date (on)"
   # Waiting, working, then idle.
   itmux send-keys Tab Tab Tab 2>/dev/null
   iexpect "the idle list keeps the order through Tab" "banana,date,apple,cherry"
   has   "…and says so"                      "$(iscreen | sed -n '1p')" "by date"
   has   "…as does the header"               "$(iscreen | sed -n '3p')" "sort by date (on)"
-  # Off again by F4, the key standing in for ctrl-s on a phone's key bar,
+  itmux send-keys C-s 2>/dev/null
+  iexpect "ctrl-s puts tmux order back" "apple,banana,cherry,date"
+  hasnt "…and the border stops saying so"   "$(iscreen | sed -n '1p')" "by date"
+  # On again by F4, the key standing in for ctrl-s on a phone's key bar,
   # which proves the two are one switch and not two that happen to agree.
   itmux send-keys F4 2>/dev/null
-  iexpect "F4, a second press, puts tmux order back" "apple,banana,cherry,date"
-  hasnt "…and the border stops saying so"   "$(iscreen | sed -n '1p')" "by date"
+  iexpect "F4, a second press, orders them by the last message again" "banana,date,apple,cherry"
+  has   "…and the border says so again"     "$(iscreen | sed -n '1p')" "by date"
   itmux send-keys Escape 2>/dev/null
   n=0; while [ "$n" -lt 60 ] && itmux has-session 2>/dev/null; do n=$((n+1)); sleep 0.05; done
   eq "…and it chose nothing"                "" "$(cat "$IT/chosen" 2>/dev/null)"

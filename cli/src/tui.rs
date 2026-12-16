@@ -515,6 +515,14 @@ fn sessions_enabled() -> bool {
     env::on("TAIMUX_SESSIONS")
 }
 
+/// Whether a picker opens sorted by date, which it does unless
+/// `TAIMUX_BY_DATE=0`. Only where it STARTS: ctrl-s is bound either way, and a
+/// reopen carries whatever the picker it replaces had, so a resize never flips
+/// the order back under you.
+pub fn by_date_default() -> bool {
+    env::on("TAIMUX_BY_DATE")
+}
+
 /// Following the terminal is on unless it is turned off. `0` leaves a popup at
 /// whatever size it opened with, which is what every version before this did.
 fn resize_enabled() -> bool {
@@ -1231,7 +1239,7 @@ fn outgrown(ours: (u16, u16), client: (u16, u16), slack: u16) -> bool {
 /// Its Default is an ORDINARY open, not an empty struct: `preview` is on unless
 /// something turned it off, and deriving Default silently opened every picker
 /// with the preview hidden, which showed up as the list being twice as tall as
-/// the page keys expected.
+/// the page keys expected. `by_date` is on too, unless `TAIMUX_BY_DATE=0`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct State {
     pub query: String,
@@ -1256,7 +1264,7 @@ impl Default for State {
             mode: "all",
             search: true,
             search_past: true,
-            by_date: false,
+            by_date: by_date_default(),
             preview: true,
             on: String::new(),
             client: String::new(),
@@ -2740,14 +2748,35 @@ mod tests {
     /// list had the preview's half of the window too.
     #[test]
     fn the_default_state_is_an_ordinary_open() {
+        let _env = taimux_core::env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("TAIMUX_BY_DATE");
         let d = State::default();
         assert!(d.preview);
         // every list searches what was said from the start
         assert!(d.search);
         assert!(d.search_past);
-        assert!(!d.by_date);
+        // …and every list is newest first from the start
+        assert!(d.by_date);
         assert_eq!(Mode::from_key(d.mode), Mode::All);
         assert!(d.query.is_empty() && d.on.is_empty());
+    }
+
+    /// `TAIMUX_BY_DATE=0` opts out of opening by date, and only `0` does: the
+    /// same "on unless it says 0" shape as every other switch here.
+    #[test]
+    fn taimux_by_date_0_opens_best_match_first() {
+        let _env = taimux_core::env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("TAIMUX_BY_DATE", "0");
+        let off = State::default().by_date;
+        std::env::set_var("TAIMUX_BY_DATE", "1");
+        let on = State::default().by_date;
+        std::env::remove_var("TAIMUX_BY_DATE");
+        assert!(!off, "0 opens best match first");
+        assert!(on, "anything else is the default");
     }
 
     /// tmux shrinks a popup to fit a client that got smaller and grows it back

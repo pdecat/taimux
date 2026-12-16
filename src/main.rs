@@ -760,7 +760,10 @@ fn restored_state() -> taimux_cli::tui::State {
         // said; only a reopen of a picker that had one of them off says `0`.
         search: taimux_core::env::var("TAIMUX_STATE_SEARCH").is_none_or(|v| v == "1"),
         search_past: taimux_core::env::var("TAIMUX_STATE_SEARCH_PAST").is_none_or(|v| v == "1"),
-        by_date: get("TAIMUX_STATE_BY_DATE") == "1",
+        // Absent means an ordinary open, sorted by date unless TAIMUX_BY_DATE=0.
+        // A reopen always says, so a ctrl-s from before the resize holds.
+        by_date: taimux_core::env::var("TAIMUX_STATE_BY_DATE")
+            .map_or_else(taimux_cli::tui::by_date_default, |v| v == "1"),
         // Absent means an ordinary open, where the preview is on.
         preview: taimux_core::env::var("TAIMUX_STATE_PREVIEW").is_none_or(|v| v == "1"),
         on: get("TAIMUX_STATE_ON"),
