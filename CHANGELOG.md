@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.30.0](https://github.com/pdecat/taimux/compare/v0.29.0...v0.30.0) (2026-12-16)
+
+
+### Features
+
+* every list opens sorted by date, TAIMUX_BY_DATE=0 opts out ([09eb651](https://github.com/pdecat/taimux/commit/09eb65105b7d345fb8e268e3e64247ead17663b2))
+
 ## [0.29.0](https://github.com/pdecat/taimux/compare/v0.28.2...v0.29.0) (2026-12-15)
 
 
