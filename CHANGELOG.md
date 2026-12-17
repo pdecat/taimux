@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.2](https://github.com/pdecat/taimux/compare/v0.31.1...v0.31.2) (2026-12-17)
+
+
+### Bug fixes
+
+* a pane tmux titled with the host name takes its conversation's title ([c95a199](https://github.com/pdecat/taimux/commit/c95a199c46c5894239f0f95f55d96d76fede15dd))
+
 ## [0.31.1](https://github.com/pdecat/taimux/compare/v0.31.0...v0.31.1) (2026-12-16)
 
 
