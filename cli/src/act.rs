@@ -290,6 +290,23 @@ pub fn restart_one(exe: &str, pane: &str) {
         return;
     }
 
+    // A background session no pane shows has no pane to type into, and its
+    // restart is a respawn, which a whole plan does with the guards that go
+    // with it. Said here, before the host check, which would read `bg` as a
+    // host name.
+    if let Some(job) = taimux_core::detached::split_id(pane) {
+        clear(&mut out);
+        println!(
+            "\x1b[1mtaimux: {} is a background session no pane shows\x1b[0m\n",
+            job
+        );
+        println!("  Enter attaches it in a new window. Its restart is a respawn: F8");
+        println!("  respawns every outdated one after showing the plan, or run:\n");
+        println!("    claude respawn {}\n", job);
+        any_key();
+        return;
+    }
+
     // Another host's session. A restart reads /proc, resolves a transcript under
     // ~/.claude and sends keys to a tmux pane, all of which have to happen where
     // the session is, and that host's own taimux does all three. Rather than
@@ -504,6 +521,15 @@ pub fn conversation_of(pane: &str) -> Result<(String, String), String> {
     }
     if pane == "dead:!" {
         return Err("that row is a note, not a conversation".into());
+    }
+    // A background session no pane shows: the transcript its job writes.
+    if let Some(job) = taimux_core::detached::split_id(pane) {
+        let found = taimux_core::detached::find(job)
+            .ok_or_else(|| format!("agent view no longer lists background session {}", job))?;
+        return found
+            .transcript()
+            .map(|t| ("claude".to_string(), t.to_string_lossy().into_owned()))
+            .ok_or_else(|| "nothing has been said in that session yet".into());
     }
     if remote::pane_host(pane).is_some() {
         return Err(format!(

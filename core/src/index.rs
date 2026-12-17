@@ -395,9 +395,13 @@ pub fn dead_rows(now: i64) -> String {
     // atuin's threads go in among this machine's, as the history they are: the
     // ones this disk lacks as rows of their own, and what it knows about forks
     // as the tree they hang in.
+    // A conversation an agent view job writes is not past either, running or
+    // parked: it has a list of its own, and resuming it here would branch a
+    // conversation agent view still owns. See `detached`.
+    let jobs = crate::detached::active_sessions();
     let all: Vec<Session> = crate::atuin::merged(sessions())
         .into_iter()
-        .filter(|e| e.pane == "-")
+        .filter(|e| e.pane == "-" && !of_a_job(e, &jobs))
         .collect();
     let keys: Vec<(String, String)> = all
         .iter()
@@ -412,6 +416,16 @@ pub fn dead_rows(now: i64) -> String {
         HashSet::new()
     };
     past_rows(all, &parent, &crate::atuin::host_labels(), &far, now)
+}
+
+/// Whether a past row is the conversation of an active background job, which
+/// `jobs` holds by session id: a claude transcript is named after its session.
+fn of_a_job(e: &Session, jobs: &HashSet<String>) -> bool {
+    !jobs.is_empty()
+        && e.agent == "claude"
+        && std::path::Path::new(&e.key)
+            .file_stem()
+            .is_some_and(|s| jobs.contains(&*s.to_string_lossy()))
 }
 
 /// The tenth field of a past row atuin recorded on another host, which is
@@ -749,6 +763,24 @@ mod tests {
         assert_eq!(tenth("dead:atuin:0aaa"), Some(Some(ELSEWHERE.into())));
         assert_eq!(tenth("dead:atuin:0bbb"), Some(None), "recorded here");
         assert_eq!(tenth("dead:claude:0aaa"), Some(None), "on this disk");
+    }
+
+    /// A past row whose conversation an active background job writes is that
+    /// job's, by the transcript's name, and only a claude one is.
+    #[test]
+    fn a_conversation_a_job_writes_is_not_past() {
+        let jobs: HashSet<String> = ["d26c9184-df27".to_string()].into();
+        let mut e = sess(1, "-", "/p/proj/d26c9184-df27.jsonl");
+        assert!(of_a_job(&e, &jobs));
+        e.key = "/p/proj/0aaa.jsonl".into();
+        assert!(!of_a_job(&e, &jobs));
+        let mut other = sess(1, "-", "/p/proj/d26c9184-df27.jsonl");
+        other.agent = "codex".into();
+        assert!(!of_a_job(&other, &jobs));
+        assert!(!of_a_job(
+            &sess(1, "-", "/p/proj/d26c9184-df27.jsonl"),
+            &HashSet::new()
+        ));
     }
 
     /// Whatever a loop in the parents leaves unreached is still listed.

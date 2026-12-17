@@ -84,6 +84,10 @@ pub enum Mode {
     Background,
     Outdated,
     Panes,
+    /// Agent view's background sessions no pane shows: see `detached`. Between
+    /// every pane and the past list, since these run with no pane at all, and
+    /// are not past either.
+    Detached,
     Dead,
 }
 
@@ -108,6 +112,8 @@ impl Mode {
             // Every row, the panes with no session in them as well: those ride
             // on `Input::panes`, since a pane is not a state of a session.
             Mode::Panes => "",
+            // Its own list, as the past one is: nothing in it is a pane.
+            Mode::Detached => "",
             Mode::Dead => "dead",
         }
     }
@@ -123,6 +129,9 @@ impl Mode {
             Mode::Background => "running background work",
             Mode::Outdated => "running outdated code",
             Mode::Panes => "every pane",
+            // Not "background", which the stop for work a finished turn left
+            // running already says: two lists one word apart would read as one.
+            Mode::Detached => "background sessions not attached",
             Mode::Dead => "past sessions",
         }
     }
@@ -138,6 +147,7 @@ impl Mode {
             Mode::Background => "background",
             Mode::Outdated => "outdated",
             Mode::Panes => "panes",
+            Mode::Detached => "detached",
             Mode::Dead => "dead",
         }
     }
@@ -150,6 +160,7 @@ impl Mode {
             "background" => Mode::Background,
             "outdated" => Mode::Outdated,
             "panes" => Mode::Panes,
+            "detached" => Mode::Detached,
             "dead" => Mode::Dead,
             _ => Mode::All,
         }
@@ -165,8 +176,10 @@ impl Mode {
     ///
     /// The background stop is always on, as the states are: it can be empty
     /// right now, but nothing about the machine says it always will be. So is
-    /// the every-pane stop, which never is: the picker is itself in a pane.
-    fn cycle(ended: bool, outdated: bool) -> [(Mode, bool); 8] {
+    /// the every-pane stop, which never is: the picker is itself in a pane. The
+    /// stop for background sessions no pane shows is on wherever agent view has
+    /// ever run a job (`detached`), empty or not.
+    fn cycle(ended: bool, outdated: bool, detached: bool) -> [(Mode, bool); 9] {
         [
             (Mode::All, true),
             (Mode::Input, true),
@@ -175,14 +188,15 @@ impl Mode {
             (Mode::Background, true),
             (Mode::Outdated, outdated),
             (Mode::Panes, true),
+            (Mode::Detached, detached),
             (Mode::Dead, ended),
         ]
     }
 
     /// One step round the ring, forwards or back, skipping the stops that are
     /// not on.
-    fn step(self, back: bool, ended: bool, outdated: bool) -> Mode {
-        let cycle = Mode::cycle(ended, outdated);
+    fn step(self, back: bool, ended: bool, outdated: bool, detached: bool) -> Mode {
+        let cycle = Mode::cycle(ended, outdated, detached);
         let n = cycle.len();
         let at = cycle.iter().position(|(m, _)| *m == self).unwrap_or(0);
         // `at + n - k` rather than `at - k`, so going backwards past the first
@@ -196,9 +210,9 @@ impl Mode {
     }
 
     /// One step round: all, waiting, working, idle, background, outdated,
-    /// every pane, ended, all.
-    fn next(self, ended: bool, outdated: bool) -> Mode {
-        self.step(false, ended, outdated)
+    /// every pane, background sessions not attached, ended, all.
+    fn next(self, ended: bool, outdated: bool, detached: bool) -> Mode {
+        self.step(false, ended, outdated, detached)
     }
 
     /// The same ring the other way, which is what shift-tab walks.
@@ -206,10 +220,14 @@ impl Mode {
     /// Worth binding because the ring is short and the stop you want is as
     /// often the one behind you as the one ahead: overshooting "waiting for an
     /// answer" by one used to cost four more presses to come back to.
-    fn prev(self, ended: bool, outdated: bool) -> Mode {
-        self.step(true, ended, outdated)
+    fn prev(self, ended: bool, outdated: bool, detached: bool) -> Mode {
+        self.step(true, ended, outdated, detached)
     }
 }
+
+/// What makes the rows of the background sessions no pane shows, out of the
+/// pane scan that says which ones a pane does show.
+pub type DetachedRows = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
 /// Where rows come from, and what does not change while the picker is open.
 ///
@@ -232,6 +250,11 @@ pub struct Source {
     /// it. Nothing here has ever been slow, and making it async would mean
     /// showing pane rows under the "past sessions" label while it arrived.
     pub ended: Option<Box<dyn Fn() -> String>>,
+    /// The rows of agent view's background sessions no pane shows, given the
+    /// pane scan that says which ones a pane does show (`detached::rows`), or
+    /// nothing where agent view has never run a job here. Called on the refresh
+    /// thread with the scan it has just made, and once on landing on the stop.
+    pub detached: Option<DetachedRows>,
     pub cur: String,
     /// Where the pane the picker was opened from IS, for the case where that
     /// pane is not an agent session: `cur` then matches no row at all and these
@@ -531,6 +554,18 @@ pub fn local_default() -> bool {
     env::is("TAIMUX_LOCAL", "1")
 }
 
+/// The background sessions no pane shows, or nothing where that list cannot
+/// hold anything: turned off, or a machine where agent view never ran a job.
+/// `Source.detached` being None is what takes the stop out of the Tab ring.
+pub fn detached_source() -> Option<DetachedRows> {
+    taimux_core::detached::possible().then(|| {
+        Arc::new(|tsv: &str| {
+            let d = taimux_core::detached::active();
+            taimux_core::detached::rows(&d, &taimux_core::detached::shown(tsv), now())
+        }) as DetachedRows
+    })
+}
+
 /// Following the terminal is on unless it is turned off. `0` leaves a popup at
 /// whatever size it opened with, which is what every version before this did.
 fn resize_enabled() -> bool {
@@ -794,6 +829,9 @@ fn empty_note(
     } else if mode == Mode::Dead {
         lines.push("No past conversations have been found here yet.".into());
         lines.push("They are remembered as sessions come and go.".into());
+    } else if mode == Mode::Detached {
+        lines.push("Every background session is attached to a pane, or there is none.".into());
+        lines.push("Agent view's jobs come here when nothing shows them.".into());
     } else if mode == Mode::Panes {
         // Only a row source that lists no panes at all gets here: tmux always
         // has one, the pane the picker was opened from.
@@ -950,6 +988,9 @@ struct App {
     /// the next tick, and going back the other way drew the past rows under the
     /// live label until a scan came back.
     past: String,
+    /// The rows of the background sessions no pane shows, as the last refresh
+    /// on that stop made them. Its own buffer for the reason `past` has one.
+    detached: String,
     all: Vec<rows::Row>,
     view: Vec<usize>,
     sel: usize,
@@ -1036,6 +1077,46 @@ impl App {
     ///
     /// The header comes off the row rather than out of a `tmux display-message`,
     /// which is a fork the bash preview pays every time the cursor moves.
+    /// The last few turns of a conversation, for a row with no screen: a past
+    /// one, or a background session no pane shows.
+    fn push_turns(&self, body: &mut Vec<Line<'static>>, agent: &str, key: &str) {
+        let want = env::var("TAIMUX_DEAD_TURNS")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(6);
+        let turns = taimux_core::agents::turns(agent, key, want);
+        if turns.is_empty() {
+            body.push(Line::from(Span::styled(
+                "(nothing was said in this one)",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        for t in turns {
+            // Two lines a turn is enough to recognise one, and the preview
+            // pane is short.
+            let cap = self.width.max(20) * 2;
+            let what = if t.text.chars().count() > cap {
+                format!("{}…", t.text.chars().take(cap).collect::<String>())
+            } else {
+                t.text
+            };
+            let (mark, st) = if t.you {
+                (
+                    "❯ ",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                ("  ", Style::default().add_modifier(Modifier::DIM))
+            };
+            body.push(Line::from(vec![
+                Span::styled(mark, st),
+                Span::styled(what, st),
+            ]));
+            body.push(Line::from(""));
+        }
+    }
+
     fn preview(&mut self) -> (Vec<Line<'static>>, Vec<Line<'static>>, bool) {
         let Some(r) = self.view.get(self.sel).map(|&i| &self.all[i]) else {
             return (Vec::new(), Vec::new(), false);
@@ -1116,44 +1197,36 @@ impl App {
                 )));
                 return (out, body, false);
             }
-            let want = env::var("TAIMUX_DEAD_TURNS")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(6);
-            let turns = taimux_core::agents::turns(agent, key, want);
-            if turns.is_empty() {
-                body.push(Line::from(Span::styled(
-                    "(nothing was said in this one)",
-                    Style::default().fg(Color::DarkGray),
-                )));
-            }
-            for t in turns {
-                // Two lines a turn is enough to recognise one, and the preview
-                // pane is short.
-                let cap = self.width.max(20) * 2;
-                let what = if t.text.chars().count() > cap {
-                    format!("{}…", t.text.chars().take(cap).collect::<String>())
-                } else {
-                    t.text
-                };
-                let (mark, st) = if t.you {
-                    (
-                        "❯ ",
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    )
-                } else {
-                    ("  ", Style::default().add_modifier(Modifier::DIM))
-                };
-                body.push(Line::from(vec![
-                    Span::styled(mark, st),
-                    Span::styled(what, st),
-                ]));
-                body.push(Line::from(""));
-            }
+            self.push_turns(&mut body, agent, key);
             // From the top: a conversation reads forwards, and its opening is
             // already on the row as the title, so what you want first is what
             // came after it.
+            return (out, body, false);
+        }
+        // A background session no pane shows has no screen either. What there
+        // is: what the job last said about where it stands (for a parked one,
+        // what it is waiting for), then the last things said in it.
+        if let Some(job) = taimux_core::detached::split_id(&id) {
+            let found = taimux_core::detached::find(job);
+            if let Some(d) = taimux_core::detached::detail(job) {
+                body.push(Line::from(Span::styled(
+                    d,
+                    Style::default().fg(Color::Yellow),
+                )));
+                body.push(Line::from(""));
+            }
+            let Some(tr) = found.as_ref().and_then(|j| j.transcript()) else {
+                body.push(Line::from(Span::styled(
+                    if found.is_some() {
+                        "(nothing has been said in this one yet)"
+                    } else {
+                        "agent view no longer lists this session"
+                    },
+                    Style::default().fg(Color::DarkGray),
+                )));
+                return (out, body, false);
+            };
+            self.push_turns(&mut body, "claude", &tr.to_string_lossy());
             return (out, body, false);
         }
         // capture-pane only works where the pane IS, so a session on another host
@@ -1238,6 +1311,9 @@ fn tail(screen: &str, room: usize) -> Vec<Line<'static>> {
 /// went on.
 struct Refresh {
     tsv: String,
+    /// The background sessions no pane shows, made from `tsv` on the same
+    /// thread, when that stop is on screen.
+    detached: Option<String>,
     restarting: HashSet<String>,
     took: Duration,
     /// Empty unless something forked; see `stat`.
@@ -1403,6 +1479,19 @@ impl App {
         } else {
             self.restarting = (self.src.restarting)();
             self.tsv = (self.src.fetch)();
+            self.fetch_detached();
+        }
+    }
+
+    /// The background sessions no pane shows, now, off the scan in hand. Run on
+    /// landing on that stop, so it opens on its own rows rather than an empty
+    /// list waiting for the next refresh: the job listing is cached for ten
+    /// seconds, and the scan is the one already on screen.
+    fn fetch_detached(&mut self) {
+        if self.mode == Mode::Detached {
+            if let Some(d) = &self.src.detached {
+                self.detached = d(&self.tsv);
+            }
         }
     }
 
@@ -1424,6 +1513,11 @@ impl App {
         let f = self.src.fetch.clone();
         let held = self.src.restarting.clone();
         let watch = self.src.popup;
+        let det = self
+            .src
+            .detached
+            .clone()
+            .filter(|_| self.mode == Mode::Detached);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             taimux_core::stat::reset();
@@ -1433,8 +1527,10 @@ impl App {
             // way round, a row the scan held could come back unmarked.
             let restarting = held();
             let tsv = f();
+            let detached = det.map(|d| d(&tsv));
             let _ = tx.send(Refresh {
                 tsv,
+                detached,
                 restarting,
                 took: at.elapsed(),
                 spent: taimux_core::stat::report(),
@@ -1465,6 +1561,9 @@ impl App {
                 // Pane rows, whichever list is on screen. One that lands under
                 // the past list goes where it belongs and waits for the Tab back.
                 self.tsv = r.tsv;
+                if let Some(d) = r.detached {
+                    self.detached = d;
+                }
                 self.restarting = r.restarting;
                 self.pending = None;
                 true
@@ -1655,10 +1754,10 @@ impl App {
         // The ended list is a different list, not this one filtered, so its own
         // rows are already only ended ones and asking for the filter as well
         // would be asking twice.
-        let (lines, only) = if mode == Mode::Dead {
-            (&self.past, "")
-        } else {
-            (&self.tsv, mode.filter())
+        let (lines, only) = match mode {
+            Mode::Dead => (&self.past, ""),
+            Mode::Detached => (&self.detached, ""),
+            _ => (&self.tsv, mode.filter()),
         };
         rows::build(
             lines,
@@ -1761,12 +1860,17 @@ impl App {
         // Nothing installed to compare against and the outdated stop is not in
         // the ring at all: every row there would be judged against an empty
         // version, so the list could only ever be empty.
-        let (ended, outdated) = (self.src.ended.is_some(), !self.src.newver.is_empty());
+        let (ended, outdated, detached) = (
+            self.src.ended.is_some(),
+            !self.src.newver.is_empty(),
+            self.src.detached.is_some(),
+        );
         self.mode = if back {
-            self.mode.prev(ended, outdated)
+            self.mode.prev(ended, outdated, detached)
         } else {
-            self.mode.next(ended, outdated)
+            self.mode.next(ended, outdated, detached)
         };
+        self.fetch_detached();
         self.rebuild();
         self.start_refresh();
     }
@@ -1832,11 +1936,12 @@ impl App {
     /// stays the answer in tmux order, where the top row is whichever session
     /// tmux lists first, which is to say none in particular.
     ///
-    /// Not on the past list. A scan that lands there is one Tab was pressed
-    /// ahead of, its rows are not on screen, and moving the cursor anyway is a
-    /// jump through a list the scan has nothing to do with.
+    /// Not on the past list, nor on the background sessions no pane shows. A
+    /// scan that lands there is one Tab was pressed ahead of, its rows are not
+    /// on screen, and moving the cursor anyway is a jump through a list the
+    /// scan has nothing to do with.
     fn open_on(&mut self, id: &str) {
-        if self.mode == Mode::Dead || self.focus(id) {
+        if matches!(self.mode, Mode::Dead | Mode::Detached) || self.focus(id) {
             return;
         }
         if self.dated() {
@@ -1923,6 +2028,7 @@ pub fn run(src: Source) -> std::io::Result<Outcome> {
         width: row_width(term.size()?.width),
         tsv: String::new(),
         past: String::new(),
+        detached: String::new(),
         all: Vec::new(),
         view: Vec::new(),
         sel: 0,
@@ -2499,6 +2605,7 @@ mod tests {
             fetch: Arc::new(move || t.clone()),
             restarting: Arc::new(HashSet::new),
             ended: None,
+            detached: None,
             cur: String::new(),
             cur_cwd: String::new(),
             cur_target: String::new(),
@@ -2524,6 +2631,7 @@ mod tests {
             width: 100,
             tsv: String::new(),
             past: String::new(),
+            detached: String::new(),
             all: Vec::new(),
             view: Vec::new(),
             sel: 0,
@@ -3174,7 +3282,7 @@ mod tests {
         let mut m = Mode::All;
         let seen: Vec<Mode> = (0..8)
             .map(|_| {
-                m = m.next(true, true);
+                m = m.next(true, true, false);
                 m
             })
             .collect();
@@ -3200,7 +3308,7 @@ mod tests {
         let mut m = Mode::All;
         let seen: Vec<Mode> = (0..8)
             .map(|_| {
-                m = m.prev(true, true);
+                m = m.prev(true, true, false);
                 m
             })
             .collect();
@@ -3227,8 +3335,8 @@ mod tests {
             Mode::Panes,
             Mode::Dead,
         ] {
-            assert_eq!(m.next(true, true).prev(true, true), m);
-            assert_eq!(m.prev(true, true).next(true, true), m);
+            assert_eq!(m.next(true, true, false).prev(true, true, false), m);
+            assert_eq!(m.prev(true, true, false).next(true, true, false), m);
         }
     }
 
@@ -3236,11 +3344,11 @@ mod tests {
     /// picker in a mode with no rows in it.
     #[test]
     fn the_ended_mode_is_skipped_without_a_sessions_cache() {
-        assert_eq!(Mode::Panes.next(false, false), Mode::All);
-        assert_eq!(Mode::Panes.next(true, false), Mode::Dead);
+        assert_eq!(Mode::Panes.next(false, false, false), Mode::All);
+        assert_eq!(Mode::Panes.next(true, false, false), Mode::Dead);
         // and backwards it is skipped the same way
-        assert_eq!(Mode::All.prev(false, false), Mode::Panes);
-        assert_eq!(Mode::All.prev(true, false), Mode::Dead);
+        assert_eq!(Mode::All.prev(false, false, false), Mode::Panes);
+        assert_eq!(Mode::All.prev(true, false, false), Mode::Dead);
     }
 
     /// …and so is outdated, where nothing is installed to judge a version
@@ -3248,28 +3356,91 @@ mod tests {
     /// list could only ever be empty.
     #[test]
     fn the_outdated_mode_is_skipped_when_no_version_is_installed() {
-        assert_eq!(Mode::Background.next(false, true), Mode::Outdated);
-        assert_eq!(Mode::Outdated.next(false, true), Mode::Panes);
+        assert_eq!(Mode::Background.next(false, true, false), Mode::Outdated);
+        assert_eq!(Mode::Outdated.next(false, true, false), Mode::Panes);
         // both gates off: background goes straight on to every pane
-        assert_eq!(Mode::Background.next(false, false), Mode::Panes);
+        assert_eq!(Mode::Background.next(false, false, false), Mode::Panes);
         // …and going back from every pane skips it just the same
-        assert_eq!(Mode::Panes.prev(false, false), Mode::Background);
-        assert_eq!(Mode::Panes.prev(false, true), Mode::Outdated);
+        assert_eq!(Mode::Panes.prev(false, false, false), Mode::Background);
+        assert_eq!(Mode::Panes.prev(false, true, false), Mode::Outdated);
     }
 
     /// The every-pane stop is always in the ring, as the states are, and sits
-    /// just before the past list, which stays the last stop.
+    /// just before the past list, which stays the last stop (with background
+    /// sessions no pane shows between them, where that stop is on: below).
     #[test]
     fn the_every_pane_mode_is_always_on_just_before_the_past_list() {
         for (ended, outdated) in [(false, false), (true, false), (false, true), (true, true)] {
-            assert_eq!(Mode::Dead.prev(true, outdated), Mode::Panes);
+            assert_eq!(Mode::Dead.prev(true, outdated, false), Mode::Panes);
             assert_eq!(
-                Mode::Panes.next(ended, outdated),
+                Mode::Panes.next(ended, outdated, false),
                 if ended { Mode::Dead } else { Mode::All }
             );
         }
         assert_eq!(Mode::from_key(Mode::Panes.key()), Mode::Panes);
         assert_eq!(Mode::Panes.filter(), "");
+    }
+
+    /// The background sessions no pane shows sit between every pane and the
+    /// past list, and only where agent view has ever run a job: elsewhere the
+    /// stop is not in the ring at all.
+    #[test]
+    fn the_detached_stop_sits_between_every_pane_and_the_past_list() {
+        assert_eq!(Mode::Panes.next(true, true, true), Mode::Detached);
+        assert_eq!(Mode::Detached.next(true, true, true), Mode::Dead);
+        assert_eq!(Mode::Dead.prev(true, true, true), Mode::Detached);
+        assert_eq!(Mode::Detached.prev(true, true, true), Mode::Panes);
+        // with no past list either, it is the last stop before all
+        assert_eq!(Mode::Detached.next(false, true, true), Mode::All);
+        // …and off, it is skipped both ways
+        assert_eq!(Mode::Panes.next(true, true, false), Mode::Dead);
+        assert_eq!(Mode::Dead.prev(true, true, false), Mode::Panes);
+        assert_eq!(Mode::from_key(Mode::Detached.key()), Mode::Detached);
+        assert_eq!(
+            Mode::Detached.label(),
+            "background sessions not attached",
+            "not the 'running background work' stop"
+        );
+    }
+
+    /// Its own list, off its own buffer: the rows its source made, never the
+    /// pane scan's, and the cursor is not moved on a scan landing there.
+    #[test]
+    fn the_detached_list_shows_its_own_rows() {
+        let mut a = app(THREE);
+        a.src.detached = Some(Arc::new(|tsv: &str| {
+            // what `detached::rows` would make, leaving out a job a pane shows
+            let shown = taimux_core::detached::shown(tsv);
+            ["aaaaaaaa", "bbbbbbbb"]
+                .iter()
+                .filter(|j| !shown.contains(**j))
+                .map(|j| format!("bg:{j}\t2h\t/w\tclaude\t\tinput\t-\tparked {j}\t1000\t-\n"))
+                .collect()
+        }));
+        a.mode = Mode::Panes;
+        a.step_mode(false);
+        assert_eq!(a.mode, Mode::Detached);
+        assert_eq!(ids(&a), ["bg:aaaaaaaa", "bg:bbbbbbbb"]);
+        // a pane showing one takes it off the list at the next scan
+        a.tsv = format!(
+            "{}\n%9\tw:9.1\t/w\tclaude\t2.1\tidle\t-\tattached\t1\t-\tbbbbbbbb\n",
+            a.tsv.trim_end()
+        );
+        a.fetch_detached();
+        a.rebuild();
+        assert_eq!(ids(&a), ["bg:aaaaaaaa"]);
+        // …and local only keeps it, since it is this machine's
+        a.local = true;
+        a.rebuild();
+        assert_eq!(ids(&a), ["bg:aaaaaaaa"]);
+        // the empty note says what the list is for
+        let note: Vec<String> = empty_note(Mode::Detached, "", false, false, true, false, 0, 0)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert!(note
+            .iter()
+            .any(|l| l.contains("Every background session is attached")));
     }
 
     /// A machine with only shells on it has no sessions, even though every one
@@ -3308,8 +3479,8 @@ mod tests {
     #[test]
     fn the_background_mode_follows_idle_whatever_is_installed() {
         for (ended, outdated) in [(false, false), (true, false), (false, true), (true, true)] {
-            assert_eq!(Mode::Idle.next(ended, outdated), Mode::Background);
-            assert_eq!(Mode::Background.prev(ended, outdated), Mode::Idle);
+            assert_eq!(Mode::Idle.next(ended, outdated, false), Mode::Background);
+            assert_eq!(Mode::Background.prev(ended, outdated, false), Mode::Idle);
         }
     }
 
@@ -3425,8 +3596,8 @@ mod tests {
         a.query_changed();
         assert_eq!(a.live_hits, 1);
         // …and Tab from the past list does land on the live one, as the note says
-        assert_eq!(Mode::Dead.next(true, true), Mode::All);
-        assert_eq!(Mode::Dead.next(true, false), Mode::All);
+        assert_eq!(Mode::Dead.next(true, true, false), Mode::All);
+        assert_eq!(Mode::Dead.next(true, false, false), Mode::All);
         a.step_mode(false);
         assert_eq!(a.mode, Mode::All);
         assert_eq!(ids(&a), ["%2"]);

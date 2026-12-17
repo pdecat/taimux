@@ -316,7 +316,11 @@ pub fn with_panes(rows: &str, panes: &[Listed]) -> String {
 
 // ---- moved out of main.rs: composing the rows a pane scan turns into.
 /// The full row the picker consumes:
-///   pane_id \t target \t cwd \t agent \t version \t state \t mode \t title \t last \t bg
+///   pane_id \t target \t cwd \t agent \t version \t state \t mode \t title \t last \t bg \t job
+///
+/// `job` is the agent view background job the pane shows, or `-`: what the list
+/// of background sessions no pane shows leaves out (see `detached`). It is
+/// this host's alone and `wire` never sends it, since `list` stops at ten.
 ///
 /// `last` is when the session last said something, in epoch milliseconds (see
 /// `hook::last_said`), or `-` where nothing tells: only claude reports it, and
@@ -547,8 +551,16 @@ fn row_of(
         None => running(pid, agent, argv, prober),
     };
 
+    // The background job the pane shows, for the list of the ones no pane
+    // does: a pane attached to one, or left showing it as agent view's client.
+    // Never sent to another host (see `wire`), whose rows end at the tenth.
+    let job = own
+        .as_ref()
+        .filter(|o| o.via.elsewhere() && !o.job.is_empty())
+        .map_or("-", |o| o.job.as_str());
+
     Some(format!(
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         id,
         target,
         cwd,
@@ -558,7 +570,8 @@ fn row_of(
         mode,
         title,
         last,
-        bg
+        bg,
+        job
     ))
 }
 

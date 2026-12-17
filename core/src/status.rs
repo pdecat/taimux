@@ -444,26 +444,30 @@ fn in_flight_of(state: &str) -> Option<InFlight> {
     })
 }
 
-/// How long one `claude agents --json` answers for. Only a file in a shape this
-/// does not know sends anything here, and then every such pane in a pass shares
-/// one run of the CLI rather than paying for one each.
+/// How long one `claude agents --json` answers for. A file in a shape this
+/// does not know sends a pane here, and the list of background sessions no pane
+/// shows asks too: every one of them in a pass shares one run of the CLI rather
+/// than paying for one each.
 const CLI_TTL: Duration = Duration::from_secs(10);
+
+/// `claude agents --json`, run at most once per `CLI_TTL` per process. None
+/// where it could not be run or did not finish in time.
+pub fn agents_cached() -> Option<String> {
+    static CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().ok()?;
+    match cache.as_ref() {
+        Some((at, text)) if at.elapsed() < CLI_TTL => text.clone(),
+        _ => {
+            let text = agents_json();
+            *cache = Some((Instant::now(), text.clone()));
+            text
+        }
+    }
+}
 
 /// The documented way to ask, for a file this cannot read.
 fn from_cli(pid: i32) -> Option<Own> {
-    static CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
-    let text = {
-        let mut cache = CACHE.lock().ok()?;
-        match cache.as_ref() {
-            Some((at, text)) if at.elapsed() < CLI_TTL => text.clone(),
-            _ => {
-                let text = agents_json();
-                *cache = Some((Instant::now(), text.clone()));
-                text
-            }
-        }
-    }?;
-    in_cli_output(&text, pid)
+    in_cli_output(&agents_cached()?, pid)
 }
 
 fn in_cli_output(text: &str, pid: i32) -> Option<Own> {

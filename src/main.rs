@@ -553,6 +553,15 @@ fn switch(id: &str) -> i32 {
                 1
             }
         }
+    } else if let Some(job) = taimux_core::detached::split_id(&id) {
+        // Before the host check below, which would read `bg` as a host name.
+        match taimux_core::tmux::attach_job(job) {
+            Ok(()) => 0,
+            Err(why) => {
+                eprintln!("taimux: {}", why);
+                1
+            }
+        }
     } else if id.starts_with('%') {
         let zoom = taimux_core::env::on("TAIMUX_ZOOM");
         if taimux_core::tmux::switch_local(&id, zoom) {
@@ -706,6 +715,7 @@ fn pick() -> i32 {
         }),
         restarting: std::sync::Arc::new(|| taimux_core::restarting::held().into_keys().collect()),
         ended: taimux_cli::tui::ended_source(),
+        detached: taimux_cli::tui::detached_source(),
         cur: cur.clone(),
         // The LOCAL pane's, even when `cur` has just been resolved to a pane on
         // another host: it is where the person pressing the key is, and it is
@@ -1266,6 +1276,7 @@ fn main() {
                     taimux_core::restarting::held().into_keys().collect()
                 }),
                 ended: taimux_cli::tui::ended_source(),
+                detached: taimux_cli::tui::detached_source(),
                 cur: std::env::args().nth(2).unwrap_or_default(),
                 // Unset here: placing the cursor by where the current pane IS
                 // costs a tmux ask, and this entry point is the spike and what
@@ -1714,6 +1725,27 @@ fn main() {
             for (row, snip) in taimux_core::atuin::search(&q) {
                 println!("{}\t{}", row, snip);
             }
+            0
+        }
+        // The background sessions no pane shows, as the picker's stop for them
+        // lists them: agent view's active jobs, less the ones this server's
+        // panes show, off a scan of its own.
+        "detached-rows" => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let mut p = taimux_core::version::Prober::new();
+            let mut c = HashMap::new();
+            let scan = taimux_core::panes::list_rows(&mut p, &mut c);
+            print!(
+                "{}",
+                taimux_core::detached::rows(
+                    &taimux_core::detached::active(),
+                    &taimux_core::detached::shown(&scan),
+                    now
+                )
+            );
             0
         }
         // The ended-sessions list, off the sessions cache, in the same eight

@@ -46,7 +46,8 @@ into the same list, labelled by host, with no configuration at all, and `F10`
 (`Ctrl-f`) takes every other host's rows off it again: see
 [Sessions on other hosts](#sessions-on-other-hosts). And every other pane, a
 shell, an editor, a log being followed, has a list of its own: see
-[Every pane](#every-pane).
+[Every pane](#every-pane). So do Claude Code's background sessions that no pane
+shows: see [Background sessions not attached](#background-sessions-not-attached).
 
 Everything above is about *finding* a session. For Claude Code specifically,
 taimux also puts one **back**: `restart` relaunches the panes a self-update has
@@ -75,6 +76,7 @@ ones. Same pane scan, same reading of what each session is doing. See
 - [Sessions running background work](#sessions-running-background-work)
 - [Sessions running outdated code](#sessions-running-outdated-code)
 - [Every pane](#every-pane)
+- [Background sessions not attached](#background-sessions-not-attached)
 - [Past sessions](#past-sessions)
 - [Carrying a conversation into another agent](#carrying-a-conversation-into-another-agent)
 - [atuin threads](#atuin-threads)
@@ -696,7 +698,7 @@ Inside the picker:
 | click          | put the cursor on that row       |
 | double-click   | …and switch to it, as `Enter` would |
 | `Enter`        | switch to the pane (and zoom it), or [reopen a past session in its own tool](#past-sessions) |
-| `Tab`          | cycle the list: all → waiting → working → idle → [background](#sessions-running-background-work) → [outdated](#sessions-running-outdated-code) → [every pane](#every-pane) → [past](#past-sessions) → all |
+| `Tab`          | cycle the list: all → waiting → working → idle → [background](#sessions-running-background-work) → [outdated](#sessions-running-outdated-code) → [every pane](#every-pane) → [background sessions not attached](#background-sessions-not-attached) → [past](#past-sessions) → all |
 | `Shift-Tab`    | …the same ring, backwards       |
 | `F5` / `Ctrl-r` | refresh the list now           |
 | `F2` / `Ctrl-/` | toggle the preview             |
@@ -1201,8 +1203,64 @@ leaves them out.
 `list --panes`. A host whose taimux predates the flag answers with its sessions
 alone, so its other panes are missing from this list and nothing else changes.
 
-The stop is always in the ring, just before the past list, which stays the last
-stop: `Shift-Tab` from the first list still lands on the past one.
+The stop is always in the ring, just before the past list (and the
+[background sessions not attached](#background-sessions-not-attached), where
+that stop is on), which stays the last stop: `Shift-Tab` from the first list
+still lands on the past one.
+
+## Background sessions not attached
+
+Claude Code's agent view runs a conversation as a **background session**, a job
+with a worker process while it works and none at all once it has parked itself
+`blocked` on an answer. A pane shows one only while something attaches to it
+(`claude attach <id>`, or a client whose conversation was moved into the
+background), so the rest were in no list, and the one place they did turn up was
+the wrong one: a job with no pane has a transcript and no pane, which is what a
+past conversation looks like, and `Enter` there resumed a conversation agent view
+still owns, branching it. Tab's stop after every pane lists them instead:
+
+```
+background sessions not attached                                           3/3
+
+  2h      billing: reconcile the ledger              services/billing   claude 2.1.333
+  57d   ✳ api: retire the v1 endpoints               webapp/api         claude
+  88d   ✳ infra: chase the NIC resets                infra/terraform    claude
+```
+
+They come from `claude agents --json`, the documented way to ask: every job agent
+view counts as active, running or blocked, and not done, stopped or failed. Each
+is listed until a pane shows it, which the pane scan already works out for its
+own rows, so leaving those out reads no screen twice. How long ago it last said
+something goes where a pane label would, as on the past list, and the version
+column is its worker's, painted yellow when it is behind, or empty for a parked
+job, which runs nothing. A parked job is listed as waiting on an answer, since
+that is what agent view keeps it for.
+
+**Enter** attaches it, `command claude attach <id>` in a new window in its
+directory, which starts a worker for one parked with none. From then on a pane
+shows it, so it leaves this list for the live ones. The **preview** shows what the
+job last said about where it stands (for a parked one, what it is waiting for,
+read off `~/.claude/jobs/<id>/state.json`), then its last few turns.
+**Ctrl-o** hands its conversation over like any other. **Ctrl-x** says what a
+restart is for one of these, a respawn, which `F8` does for every outdated one
+after showing the plan (see
+[Restarting a background session](#restarting-a-background-session)).
+
+Their conversations are **off the past list**, running or parked: a job is not
+past, and it is listed once, here, the way a session open in a pane is listed
+once, in the live lists.
+
+The stop is in the ring only where agent view has ever run a job (there is a
+`~/.claude/jobs`): anywhere else it could only ever be empty. The listing is the
+one the session-file reading already caches, so it costs one run of the CLI, a
+twentieth of a second, at most every ten seconds while this stop or the past
+list is on screen, and nothing on the others. It is this machine's alone for now: another host's
+background sessions are not asked for. `taimux detached-rows` prints what the
+stop would list.
+
+| variable | default | |
+|---|---|---|
+| `TAIMUX_DETACHED` | `1` | `0` takes the stop out of the ring, and leaves those conversations on the past list |
 
 ## Past sessions
 
@@ -1212,7 +1270,9 @@ closed, a tmux server restarted, a machine rebooted, and a conversation you were
 three hours into is now a file nothing points at. The tool that wrote it will
 bring it back, but only if you can say *which* one, and by then you rarely can.
 
-Tab's last stop lists them, **across every agent**:
+Tab's last stop lists them, **across every agent**, but for the conversations
+of Claude Code [background sessions](#background-sessions-not-attached) agent
+view still runs or holds parked, which are not past:
 
 ```
 past sessions                                                              712/712
@@ -1907,7 +1967,9 @@ taken the update yet.
 
 A background session **no pane shows** is respawned too, by a whole plan
 (`F8`, or `taimux restart` without `--pane`), and then the respawn is all there
-is: no client to take off, nothing to retype.
+is: no client to take off, nothing to retype. Those are the ones the
+[background sessions not attached](#background-sessions-not-attached) stop
+lists.
 
 ```
   f3836aef background     jumpmux: migration-stage-completion

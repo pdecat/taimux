@@ -127,6 +127,34 @@ pub fn resume_dead(agent: &str, key: &str, cwd: &str) -> Result<(), String> {
     }
 }
 
+/// Attach a background session no pane shows, in a window of its own:
+/// `claude attach <job>`, which also starts a worker for a job parked with none.
+///
+/// Through `command`, as every line taimux types is, so a shell alias for
+/// `claude` cannot shift the subcommand out of its place. In the job's own
+/// directory when it is still here, else `$HOME`: attach works from anywhere,
+/// since the job keeps the project it was created in.
+pub fn attach_job(job: &str) -> Result<(), String> {
+    let found = crate::detached::find(job)
+        .ok_or_else(|| format!("agent view no longer lists background session {}", job))?;
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    let start = if std::path::Path::new(&found.cwd).is_dir() {
+        found.cwd.as_str()
+    } else {
+        home.as_str()
+    };
+    if run(&[
+        "new-window",
+        "-c",
+        start,
+        &format!("command claude attach {}", found.id),
+    ]) {
+        Ok(())
+    } else {
+        Err("tmux would not open a window".into())
+    }
+}
+
 /// Open a window running a line atuin printed.
 ///
 /// atuin picks the directory itself (the conversation's own when it exists

@@ -10,6 +10,7 @@
 pub mod agents;
 pub mod atuin;
 pub mod conv;
+pub mod detached;
 pub mod env;
 pub mod handoff;
 pub mod hook;

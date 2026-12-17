@@ -324,13 +324,16 @@ fn trim_trailing(cells: &mut Vec<Cell>) {
 /// atuin recorded on another host, which says so in its tenth field.
 ///
 /// Every live row of this machine's is a pane id, so anything else in a live
-/// list came from another host. A past row's id never opens on `%` (it is
+/// list came from another host, but for a background session no pane shows
+/// (`bg:<job>`), which is only ever listed by the host it runs on. A past row's id never opens on `%` (it is
 /// `dead:<agent>:<key>`), so that list goes by the field instead, and only a
 /// row known to be elsewhere is: atuin's rows from this host, and those that
 /// cannot be placed at all, stay.
 pub fn elsewhere(id: &str, state: &str, tenth: Option<&str>) -> bool {
     if state == "dead" {
         tenth == Some(taimux_core::index::ELSEWHERE)
+    } else if taimux_core::detached::split_id(id).is_some() {
+        false // a background session no pane shows is this machine's
     } else {
         !id.starts_with('%')
     }
