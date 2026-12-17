@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.33.0](https://github.com/pdecat/taimux/compare/v0.32.0...v0.33.0) (2026-12-17)
+
+
+### Features
+
+* background sessions no pane shows get a Tab stop of their own ([d989ef9](https://github.com/pdecat/taimux/commit/d989ef9955a2767285fcd47b78df34a6c4e0be20))
+
 ## [0.32.0](https://github.com/pdecat/taimux/compare/v0.31.2...v0.32.0) (2026-12-17)
 
 
