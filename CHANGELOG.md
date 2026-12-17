@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.32.0](https://github.com/pdecat/taimux/compare/v0.31.2...v0.32.0) (2026-12-17)
+
+
+### Features
+
+* F10 keeps only this machine's sessions on every list ([11d8137](https://github.com/pdecat/taimux/commit/11d8137275c4af240ea0b36c33739b0b1ff22870))
+
 ## [0.31.2](https://github.com/pdecat/taimux/compare/v0.31.1...v0.31.2) (2026-12-17)
 
 
