@@ -319,6 +319,23 @@ fn trim_trailing(cells: &mut Vec<Cell>) {
     }
 }
 
+/// Whether a row is about another machine: a session over ssh (`ha:%6`), the
+/// row a host that could not answer keeps (`ha:!`), or a past conversation
+/// atuin recorded on another host, which says so in its tenth field.
+///
+/// Every live row of this machine's is a pane id, so anything else in a live
+/// list came from another host. A past row's id never opens on `%` (it is
+/// `dead:<agent>:<key>`), so that list goes by the field instead, and only a
+/// row known to be elsewhere is: atuin's rows from this host, and those that
+/// cannot be placed at all, stay.
+pub fn elsewhere(id: &str, state: &str, tenth: Option<&str>) -> bool {
+    if state == "dead" {
+        tenth == Some(taimux_core::index::ELSEWHERE)
+    } else {
+        !id.starts_with('%')
+    }
+}
+
 /// One input line, before anything is measured.
 struct Item {
     id: String,
@@ -385,6 +402,12 @@ pub struct Input<'a> {
     /// scan as the sessions, so this is the only thing that keeps them out of
     /// the lists of what sessions are doing.
     pub panes: bool,
+    /// Leave out every row about another machine, which is what `F10` /
+    /// `Ctrl-f` switches: see `elsewhere`.
+    ///
+    /// A filter over the rows in hand rather than a reason not to fetch them, so
+    /// that switching back is a rebuild and not a round of ssh.
+    pub local: bool,
     pub query: &'a str,
     /// pane id to the snippet of what that session said, when searching.
     ///
@@ -438,6 +461,9 @@ pub fn build(lines: &str, input: &Input) -> Vec<Row> {
             continue;
         }
         let (id, target, cwd) = (f[0], f[1], f[2]);
+        if input.local && elsewhere(id, state, f.get(9).copied()) {
+            continue;
+        }
 
         // A pane id that does not open on "%" names another host, and the label
         // leads with it: "ha/main:1.7". What follows the colon says which kind of
@@ -998,6 +1024,42 @@ mod tests {
             },
         );
         assert!(r[0].to_ansi().contains("laptop-two: no answer"));
+    }
+
+    /// Local only keeps this machine's rows: its panes, and in the past list
+    /// every conversation but the ones atuin says another host recorded. A
+    /// host that could not answer goes too, since its row is about that host.
+    #[test]
+    fn local_only_leaves_out_every_row_about_another_machine() {
+        let live = "%1\ta:1.1\t/home/p\tclaude\t2.1\tidle\t-\there\n\
+                    ha:%4\td:1.1\t/home/p\tclaude\t2.1\tidle\t-\tover there\n\
+                    lap:!\tlap\t-\t-\t\tunknown\t-\tlap did not answer\n\
+                    %2\tb:1.1\t/home/p\tbash\t-\tpane\t-\ta shell";
+        let past = "dead:claude:/a\t2h\t/home/p\tclaude\t2.1\tdead\t-\tfrom this disk\t1\n\
+                    dead:atuin:0aaa\t3h\t/home/p\tclaude\t@ha\tdead\t-\tfrom ha\t1\telsewhere\n\
+                    dead:atuin:0bbb\t4h\t/home/p\tpi\t@here\tdead\t-\tpi, here\t1\n\
+                    dead:!\t-\t-\t-\t\tdead\t-\tstill reading";
+        let ids = |lines: &str, local: bool| -> Vec<String> {
+            build(
+                lines,
+                &Input {
+                    width: 100,
+                    panes: true,
+                    local,
+                    ..Default::default()
+                },
+            )
+            .into_iter()
+            .map(|r| r.pane_id)
+            .collect()
+        };
+        assert_eq!(ids(live, false).len(), 4);
+        assert_eq!(ids(live, true), ["%1", "%2"]);
+        assert_eq!(ids(past, false).len(), 4);
+        assert_eq!(
+            ids(past, true),
+            ["dead:claude:/a", "dead:atuin:0bbb", "dead:!"]
+        );
     }
 
     /// The outdated list holds exactly the rows the version column paints

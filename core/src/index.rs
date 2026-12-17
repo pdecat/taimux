@@ -28,7 +28,7 @@
 //! whole on every pass, so a version taimux does not recognise is one pass of
 //! staleness rather than a problem.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 /// Enough context to read a hit as a phrase, and no more: a snippet has to fit on
@@ -404,8 +404,24 @@ pub fn dead_rows(now: i64) -> String {
         .map(|e| (e.agent.clone(), e.key.clone()))
         .collect();
     let parent = crate::atuin::parents(&keys);
-    past_rows(all, &parent, &crate::atuin::host_labels(), now)
+    // Asked only where there is an atuin row to place: it costs this host's
+    // atuin id, which is a run of atuin the first time a process asks.
+    let far = if all.iter().any(|e| e.agent == crate::atuin::AGENT) {
+        crate::atuin::recorded_elsewhere()
+    } else {
+        HashSet::new()
+    };
+    past_rows(all, &parent, &crate::atuin::host_labels(), &far, now)
 }
+
+/// The tenth field of a past row atuin recorded on another host, which is
+/// what the picker's local-only switch (`F10` / `Ctrl-f`) leaves out.
+///
+/// A field of its own rather than read back off the host label, which says
+/// `@poulpy` for this machine as readily as `@ha` for another, and only a
+/// tenth: no other row in the past list has one, and a live row's tenth is
+/// `bg`, which this never is.
+pub const ELSEWHERE: &str = "elsewhere";
 
 /// One past conversation's cache entry, from whichever cache keeps its agent.
 pub fn past_session(agent: &str, key: &str) -> Option<Session> {
@@ -504,11 +520,14 @@ fn tree_order(mtime: &[i64], key: &[&str], parent: &[Option<usize>]) -> Vec<(usi
 ///
 /// A fork reads `↳ ` before its title, indented one step per generation. An
 /// atuin row shows its agent where a past row's agent goes and its host, where
-/// atuin names it, where a version would be (`claude @ha`), else `atuin`.
+/// atuin names it, where a version would be (`claude @ha`), else `atuin`. One
+/// in `far`, by atuin id, was recorded on another host and says so in a tenth
+/// field, `ELSEWHERE`.
 fn past_rows(
     all: Vec<Session>,
     parent: &[Option<usize>],
     hosts: &HashMap<String, String>,
+    far: &HashSet<String>,
     now: i64,
 ) -> String {
     // Rows still open in a pane are on every other list already; a fork of one
@@ -552,7 +571,7 @@ fn past_rows(
             (e.agent.as_str(), e.version.as_str())
         };
         s.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\tdead\t-\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\tdead\t-\t{}\t{}",
             past_id(&e.agent, &e.key),
             age(e.mtime, now),
             cwd,
@@ -561,6 +580,11 @@ fn past_rows(
             title,
             tree * 1000
         ));
+        if e.agent == crate::atuin::AGENT && far.contains(&e.key) {
+            s.push('\t');
+            s.push_str(ELSEWHERE);
+        }
+        s.push('\n');
     }
     s
 }
@@ -641,6 +665,7 @@ mod tests {
             ],
             &[],
             &HashMap::new(),
+            &HashSet::new(),
             now,
         );
         let ids: Vec<&str> = rows.lines().filter_map(|l| l.split('\t').next()).collect();
@@ -679,7 +704,7 @@ mod tests {
         ];
         let parent = [None, None, Some(1), None, Some(3)];
         let hosts: HashMap<String, String> = [("01f1".to_string(), "@ha".to_string())].into();
-        let rows = past_rows(all, &parent, &hosts, now);
+        let rows = past_rows(all, &parent, &hosts, &HashSet::new(), now);
         let f: Vec<Vec<&str>> = rows.lines().map(|l| l.split('\t').collect()).collect();
         let ids: Vec<&str> = f.iter().map(|r| r[0]).collect();
         assert_eq!(
@@ -698,6 +723,32 @@ mod tests {
             "and dates by its fork"
         );
         assert_eq!((f[2][3], f[2][4], f[2][7]), ("claude", "@ha", "↳ t"));
+    }
+
+    /// An atuin row another host recorded says so in a tenth field, and nothing
+    /// else does: not this host's atuin rows, and not this disk's own, even one
+    /// whose key happens to be in the set.
+    #[test]
+    fn only_an_atuin_row_from_another_host_is_marked_elsewhere() {
+        let now = 100_000;
+        let atuin = |key: &str| {
+            let mut e = sess(now - 60, "-", key);
+            e.agent = "atuin".into();
+            e.version = "claude".into();
+            e
+        };
+        let all = vec![atuin("0aaa"), atuin("0bbb"), sess(now - 30, "-", "0aaa")];
+        let far: HashSet<String> = ["0aaa".to_string()].into();
+        let rows = past_rows(all, &[], &HashMap::new(), &far, now);
+        let tenth = |id: &str| {
+            rows.lines()
+                .map(|l| l.split('\t').collect::<Vec<_>>())
+                .find(|f| f[0] == id)
+                .map(|f| f.get(9).map(|s| s.to_string()))
+        };
+        assert_eq!(tenth("dead:atuin:0aaa"), Some(Some(ELSEWHERE.into())));
+        assert_eq!(tenth("dead:atuin:0bbb"), Some(None), "recorded here");
+        assert_eq!(tenth("dead:claude:0aaa"), Some(None), "on this disk");
     }
 
     /// Whatever a loop in the parents leaves unreached is still listed.

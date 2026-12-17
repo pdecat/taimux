@@ -523,6 +523,14 @@ pub fn by_date_default() -> bool {
     env::on("TAIMUX_BY_DATE")
 }
 
+/// Whether a picker opens with only this machine's sessions on it, which it
+/// does with `TAIMUX_LOCAL=1`. Off otherwise, the other way round from
+/// `TAIMUX_BY_DATE`: what another host is doing is what federation is there to
+/// show. Only where it STARTS, as with by date: ctrl-f is bound either way.
+pub fn local_default() -> bool {
+    env::is("TAIMUX_LOCAL", "1")
+}
+
 /// Following the terminal is on unless it is turned off. `0` leaves a popup at
 /// whatever size it opened with, which is what every version before this did.
 fn resize_enabled() -> bool {
@@ -630,6 +638,7 @@ fn chord_of(code: KeyCode) -> Option<char> {
         KeyCode::F(6) => Some('o'),
         KeyCode::F(7) => Some('x'),
         KeyCode::F(9) => Some('u'),
+        KeyCode::F(10) => Some('f'),
         _ => None,
     }
 }
@@ -641,7 +650,14 @@ fn chord_of(code: KeyCode) -> Option<char> {
 /// `chord_of`): they are what a phone can press, and each is shorter, so more of
 /// the line fits in a narrow popup. In key order, so the line reads like the
 /// key bar it is there for.
-fn header(script: bool, ended: bool, search_key: bool, search_on: bool, by_date: bool) -> String {
+fn header(
+    script: bool,
+    ended: bool,
+    search_key: bool,
+    search_on: bool,
+    by_date: bool,
+    local: bool,
+) -> String {
     let mut h = String::from("enter: switch");
     if ended {
         h.push_str("/resume");
@@ -666,6 +682,13 @@ fn header(script: bool, ended: bool, search_key: bool, search_on: bool, by_date:
         // reads as two different things.
         h.push_str("   f6: hand off   f7: restart   f8: restart all outdated");
     }
+    // Last, in key order, so it is the first thing a narrow popup cuts. Bound on
+    // every list, the past one included, as f4 is.
+    h.push_str(if local {
+        "   f10: local only (on)"
+    } else {
+        "   f10: local only"
+    });
     // f9 clears the query, and is named where that matters instead: under a
     // query that matches nothing (see `empty_note`). ctrl-u never had a place
     // here either.
@@ -715,6 +738,12 @@ fn room_for_tag(width: u16, count: &str) -> bool {
 /// A claude session open in a pane is left out of the past list, so the session a
 /// pasted merge request URL came from sat one Tab away while this list said
 /// "Nothing matches" and no more, and the search was given up as a miss.
+///
+/// `far` is how many rows local only is keeping off this list, counted only
+/// where that leaves it empty (see `App::far_hits`). A switch that empties a
+/// list and then says nothing about itself reads exactly like a machine with
+/// nothing on it, and it is the one silence here that a key undoes.
+#[allow(clippy::too_many_arguments)]
 fn empty_note(
     mode: Mode,
     query: &str,
@@ -723,6 +752,7 @@ fn empty_note(
     ended: bool,
     search_hint: bool,
     live_hits: usize,
+    far: usize,
 ) -> Vec<Line<'static>> {
     let mut lines: Vec<String> = Vec::new();
     if scanning {
@@ -752,6 +782,14 @@ fn empty_note(
                 n
             )),
         }
+        match far {
+            0 => {}
+            1 => lines.push("A session on another host matches it: f10 (ctrl-f) shows it.".into()),
+            n => lines.push(format!(
+                "{} sessions on other hosts match it: f10 (ctrl-f) shows them.",
+                n
+            )),
+        }
         lines.push("f9 (ctrl-u) clears it.".into());
     } else if mode == Mode::Dead {
         lines.push("No past conversations have been found here yet.".into());
@@ -775,6 +813,17 @@ fn empty_note(
         lines.push(format!("Nothing is {} right now.", mode.label()));
         lines.push("Tab moves on to the next list.".into());
     }
+    if query.is_empty() {
+        match far {
+            0 => {}
+            1 => lines
+                .push("Local only is hiding one on another host: f10 (ctrl-f) shows it.".into()),
+            n => lines.push(format!(
+                "Local only is hiding {} on other hosts: f10 (ctrl-f) shows them.",
+                n
+            )),
+        }
+    }
     lines.push(String::new());
     lines.push("Esc closes this.".into());
     lines
@@ -789,23 +838,41 @@ fn empty_note(
 /// Asked of the scan rather than of whether it is empty, which it used to be and
 /// can no longer be: every pane is in it, so a machine with nothing running
 /// would read as one whose sessions are all in some other state.
-fn no_sessions(tsv: &str) -> bool {
+///
+/// With `local`, another host's rows are not this machine's sessions either, so
+/// a machine whose only sessions are over ssh reads as having none, which under
+/// local only is what it has.
+fn no_sessions(tsv: &str, local: bool) -> bool {
     !tsv.lines().any(|l| {
         let f: Vec<&str> = l.split('\t').collect();
-        f.len() >= 7 && f[5] != taimux_core::panes::PANE
+        f.len() >= 7
+            && f[5] != taimux_core::panes::PANE
+            && !(local && rows::elsewhere(f[0], f[5], f.get(9).copied()))
     })
 }
 
 /// The border label: which list and in what order, whether the timer and text
 /// search are on, and whether a refresh is taking long enough to be worth
 /// mentioning.
-fn label(mode: Mode, by_date: bool, live: bool, search: bool, refreshing: bool) -> String {
+fn label(
+    mode: Mode,
+    by_date: bool,
+    local: bool,
+    live: bool,
+    search: bool,
+    refreshing: bool,
+) -> String {
     let mut s = format!(" {}", mode.label());
     // Straight after the name, since it says what order that list is in. It is
     // a setting, like ⌕, so it shows whether a query is typed or not: a label
     // that came and went as you typed would read as the order changing under you.
     if by_date {
         s.push_str(" · by date");
+    }
+    // A setting too, and one that says which rows the list holds, so it is
+    // beside the order rather than among the picker's own states.
+    if local {
+        s.push_str(" · local");
     }
     if live {
         s.push_str(" · live");
@@ -864,6 +931,12 @@ struct App {
     /// what it is doing now. Patrick's call to open it up: "which of these
     /// spoke last" is a question worth asking of any of them.
     by_date: bool,
+    /// Only this machine's rows, every other host's left out: its sessions
+    /// over ssh, the row a host that could not answer keeps, and the past
+    /// conversations atuin recorded elsewhere. One switch for every list, as
+    /// `by_date` is, and a filter over the rows in hand, so switching back
+    /// costs no fetch.
+    local: bool,
     preview: bool,
     query: String,
     width: usize,
@@ -944,6 +1017,10 @@ struct App {
     /// query is applied rather than when the note is drawn, since a draw runs on
     /// every tick and this lays out the live rows and reads their index files.
     live_hits: usize,
+    /// How many rows local only is keeping off a list that is empty because of
+    /// it, for the empty note to name the key that brings them back. Counted
+    /// with `live_hits` and for the same reason.
+    far_hits: usize,
 }
 
 impl App {
@@ -1249,6 +1326,7 @@ pub struct State {
     /// ctrl-t turned that off there.
     pub search_past: bool,
     pub by_date: bool,
+    pub local: bool,
     pub preview: bool,
     /// The row the cursor was on, by pane id.
     pub on: String,
@@ -1265,6 +1343,7 @@ impl Default for State {
             search: true,
             search_past: true,
             by_date: by_date_default(),
+            local: local_default(),
             preview: true,
             on: String::new(),
             client: String::new(),
@@ -1568,6 +1647,11 @@ impl App {
 
     /// `mode`'s list, laid out for the query typed, before the query filters it.
     fn layout(&self, mode: Mode) -> Vec<rows::Row> {
+        self.layout_as(mode, self.local)
+    }
+
+    /// …with local only on or off, whichever the picker is set to.
+    fn layout_as(&self, mode: Mode, local: bool) -> Vec<rows::Row> {
         // The ended list is a different list, not this one filtered, so its own
         // rows are already only ended ones and asking for the filter as well
         // would be asking twice.
@@ -1597,6 +1681,7 @@ impl App {
                 with_background: mode == Mode::Run,
                 // The one list that also holds the panes no session runs in.
                 panes: mode == Mode::Panes,
+                local,
                 query: &self.query,
                 snips: self.snippets(mode),
                 // A live pane can publish no title at all: claude sets one at a
@@ -1613,6 +1698,25 @@ impl App {
     fn apply_query(&mut self) {
         self.view = filter(&self.all, &self.query, &self.matcher, self.dated());
         self.live_hits = self.count_live_hits();
+        self.far_hits = self.count_far_hits();
+    }
+
+    /// How many rows local only keeps off the list on screen, for this query,
+    /// asked only where it leaves that list empty: anywhere else the rows say
+    /// enough, and it would be a second layout on every keystroke. With nothing
+    /// of this machine's kept, every row the other layout keeps is another
+    /// host's.
+    fn count_far_hits(&self) -> usize {
+        if !self.local || !self.view.is_empty() {
+            return 0;
+        }
+        filter(
+            &self.layout_as(self.mode, false),
+            &self.query,
+            &self.matcher,
+            false,
+        )
+        .len()
     }
 
     /// How many rows the live list would keep for this query, asked only where
@@ -1813,6 +1917,7 @@ pub fn run(src: Source) -> std::io::Result<Outcome> {
         search: false,
         search_past: false,
         by_date: false,
+        local: false,
         preview: true,
         query: String::new(),
         width: row_width(term.size()?.width),
@@ -1833,6 +1938,7 @@ pub fn run(src: Source) -> std::io::Result<Outcome> {
         client: None,
         restarting: HashSet::new(),
         live_hits: 0,
+        far_hits: 0,
         src,
     };
     // Whatever a previous instance was doing when the terminal grew under it.
@@ -1845,6 +1951,7 @@ pub fn run(src: Source) -> std::io::Result<Outcome> {
     app.search = app.src.state.search && search_enabled();
     app.search_past = app.src.state.search_past && search_enabled();
     app.by_date = app.src.state.by_date;
+    app.local = app.src.state.local;
     app.preview = app.src.state.preview;
     // Even the FIRST scan runs off the loop. It used to be synchronous, on the
     // reasoning that there is nothing to draw until it lands, and what that
@@ -1901,6 +2008,7 @@ pub fn run(src: Source) -> std::io::Result<Outcome> {
                 .title(label(
                     app.mode,
                     app.dated(),
+                    app.local,
                     live,
                     app.searching(),
                     app.refreshing(),
@@ -1943,6 +2051,7 @@ pub fn run(src: Source) -> std::io::Result<Outcome> {
                         search_enabled(),
                         app.searching(),
                         app.dated(),
+                        app.local,
                     ),
                     Style::default().fg(Color::DarkGray),
                 ))),
@@ -1988,10 +2097,11 @@ pub fn run(src: Source) -> std::io::Result<Outcome> {
                         // have the mode filter applied, so one idle session
                         // viewed through the waiting list read as a machine
                         // with nothing running on it at all.
-                        no_sessions(&app.tsv),
+                        no_sessions(&app.tsv, app.local),
                         app.src.ended.is_some(),
                         search_enabled() && !app.searching(),
                         app.live_hits,
+                        app.far_hits,
                     ))
                     .style(Style::default().fg(Color::DarkGray))
                     .wrap(Wrap { trim: false }),
@@ -2215,6 +2325,16 @@ pub fn run(src: Source) -> std::io::Result<Outcome> {
                         app.by_date = !app.by_date;
                         app.rebuild();
                     }
+                    // Local only: every other host's rows out of every list, or
+                    // back. A rebuild for the same reason as ctrl-s, so the
+                    // cursor stays on the session it was on wherever that
+                    // session is still listed. Nothing is fetched either way:
+                    // the remote rows keep arriving behind the filter, so the
+                    // second press shows them at once.
+                    KeyCode::Char('f') if ctrl => {
+                        app.local = !app.local;
+                        app.rebuild();
+                    }
                     // ctrl-/ reaches a terminal as several different bytes, so
                     // all of them are taken rather than one.
                     KeyCode::Char('/') | KeyCode::Char('_') | KeyCode::Char('\u{1f}') if ctrl => {
@@ -2357,6 +2477,7 @@ pub fn run(src: Source) -> std::io::Result<Outcome> {
             search: app.search,
             search_past: app.search_past,
             by_date: app.by_date,
+            local: app.local,
             preview: app.preview,
             on: app
                 .selected()
@@ -2397,6 +2518,7 @@ mod tests {
             search: false,
             search_past: false,
             by_date: false,
+            local: false,
             preview: true,
             query: String::new(),
             width: 100,
@@ -2417,6 +2539,7 @@ mod tests {
             client: None,
             restarting: HashSet::new(),
             live_hits: 0,
+            far_hits: 0,
         };
         a.fetch();
         a.rebuild();
@@ -2639,7 +2762,7 @@ mod tests {
         a.pending_since = Instant::now() - Duration::from_secs(2);
         assert!(a.refreshing());
         assert_eq!(
-            label(Mode::All, false, true, false, true),
+            label(Mode::All, false, false, true, false, true),
             " agent sessions · live · refreshing "
         );
     }
@@ -2664,15 +2787,15 @@ mod tests {
         };
 
         // nothing running at all, which is the reported case
-        let none = text(empty_note(Mode::All, "", false, true, false, false, 0));
+        let none = text(empty_note(Mode::All, "", false, true, false, false, 0, 0));
         assert!(none.contains("No agent sessions on this machine"), "{none}");
         assert!(none.contains("Esc closes this"), "{none}");
         // …and with an ended list to offer, it offers it
-        let none_ended = text(empty_note(Mode::All, "", false, true, true, false, 0));
+        let none_ended = text(empty_note(Mode::All, "", false, true, true, false, 0, 0));
         assert!(none_ended.contains("Tab reaches the conversations that ended"));
 
         // something IS running, just not in this state
-        let filtered = text(empty_note(Mode::Input, "", false, false, true, false, 0));
+        let filtered = text(empty_note(Mode::Input, "", false, false, true, false, 0, 0));
         assert!(
             filtered.contains("Nothing is waiting for an answer right now"),
             "{filtered}"
@@ -2680,7 +2803,16 @@ mod tests {
         assert!(!filtered.contains("No agent sessions"), "{filtered}");
 
         // a query nobody matches, which says what to press to undo it
-        let q = text(empty_note(Mode::All, "zzz", false, false, true, false, 0));
+        let q = text(empty_note(
+            Mode::All,
+            "zzz",
+            false,
+            false,
+            true,
+            false,
+            0,
+            0,
+        ));
         assert!(q.contains("Nothing matches zzz"), "{q}");
         assert!(q.contains("f9 (ctrl-u) clears it"), "{q}");
         assert!(!q.contains("ctrl-t"), "no search to offer: {q}");
@@ -2694,6 +2826,7 @@ mod tests {
             false,
             true,
             true,
+            0,
             0,
         ));
         assert!(
@@ -2710,6 +2843,7 @@ mod tests {
             true,
             false,
             1,
+            0,
         ));
         assert!(
             one.contains("A session still open in a pane matches it: Tab shows it."),
@@ -2724,14 +2858,37 @@ mod tests {
             true,
             false,
             2,
+            0,
         ));
         assert!(
             two.contains("2 sessions still open in panes match it: Tab shows them."),
             "{two}"
         );
+        // …and names f10 when local only is what emptied the list, the one
+        // silence here a key undoes
+        let far_q = text(empty_note(
+            Mode::All,
+            "zzz",
+            false,
+            false,
+            true,
+            false,
+            0,
+            2,
+        ));
+        assert!(
+            far_q.contains("2 sessions on other hosts match it: f10 (ctrl-f) shows them."),
+            "{far_q}"
+        );
+        let far = text(empty_note(Mode::Idle, "", false, false, true, false, 0, 1));
+        assert!(
+            far.contains("Local only is hiding one on another host: f10 (ctrl-f) shows it."),
+            "{far}"
+        );
+        assert!(!q.contains("f10"), "nothing hidden, nothing to name: {q}");
 
         // the ended list, before anything has ended
-        let dead = text(empty_note(Mode::Dead, "", false, false, true, false, 0));
+        let dead = text(empty_note(Mode::Dead, "", false, false, true, false, 0, 0));
         assert!(
             dead.contains("No past conversations have been found here yet"),
             "{dead}"
@@ -2740,13 +2897,22 @@ mod tests {
         // …and before the first scan has come back at all, which is the state a
         // popup used to show as an empty box. It outranks every other case,
         // because none of them is known yet.
-        let scanning = text(empty_note(Mode::All, "", true, true, true, false, 0));
+        let scanning = text(empty_note(Mode::All, "", true, true, true, false, 0, 0));
         assert!(
             scanning.contains("Looking for agent sessions"),
             "{scanning}"
         );
         assert!(!scanning.contains("No agent sessions"), "{scanning}");
-        let scanning_q = text(empty_note(Mode::Input, "zzz", true, false, true, false, 0));
+        let scanning_q = text(empty_note(
+            Mode::Input,
+            "zzz",
+            true,
+            false,
+            true,
+            false,
+            0,
+            0,
+        ));
         assert!(
             scanning_q.contains("Looking for agent sessions"),
             "{scanning_q}"
@@ -2763,6 +2929,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         std::env::remove_var("TAIMUX_BY_DATE");
+        std::env::remove_var("TAIMUX_LOCAL");
         let d = State::default();
         assert!(d.preview);
         // every list searches what was said from the start
@@ -2770,6 +2937,8 @@ mod tests {
         assert!(d.search_past);
         // …and every list is newest first from the start
         assert!(d.by_date);
+        // …with every host's sessions on them
+        assert!(!d.local);
         assert_eq!(Mode::from_key(d.mode), Mode::All);
         assert!(d.query.is_empty() && d.on.is_empty());
     }
@@ -2788,6 +2957,23 @@ mod tests {
         std::env::remove_var("TAIMUX_BY_DATE");
         assert!(!off, "0 opens best match first");
         assert!(on, "anything else is the default");
+    }
+
+    /// `TAIMUX_LOCAL=1` opens with local only on, and only `1` does: the "off
+    /// unless it says 1" shape, since every host is what a picker shows.
+    #[test]
+    fn taimux_local_1_opens_with_only_this_machine() {
+        let _env = taimux_core::env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("TAIMUX_LOCAL", "1");
+        let on = State::default().local;
+        std::env::set_var("TAIMUX_LOCAL", "yes");
+        let other = State::default().local;
+        std::env::remove_var("TAIMUX_LOCAL");
+        let unset = State::default().local;
+        assert!(on, "1 opens local only");
+        assert!(!other && !unset, "anything else shows every host");
     }
 
     /// tmux shrinks a popup to fit a client that got smaller and grows it back
@@ -2830,6 +3016,7 @@ mod tests {
         a.mode = Mode::Run;
         a.search = true;
         a.by_date = true;
+        a.local = true;
         a.preview = false;
         a.query_changed();
         let state = State {
@@ -2838,6 +3025,7 @@ mod tests {
             search: a.search,
             search_past: a.search_past,
             by_date: a.by_date,
+            local: a.local,
             preview: a.preview,
             on: a.selected().map(|r| r.pane_id.clone()).unwrap_or_default(),
             // The client the popup was on, which the reopen must target rather
@@ -2852,6 +3040,7 @@ mod tests {
                 search: true,
                 search_past: false,
                 by_date: true,
+                local: true,
                 preview: false,
                 on: "%2".into(),
                 client: "/dev/pts/7".into(),
@@ -3088,15 +3277,26 @@ mod tests {
     /// sessions are all in some other list.
     #[test]
     fn a_scan_of_only_plain_panes_found_no_session() {
-        assert!(no_sessions(""));
-        assert!(no_sessions("%1\tw:1.1\t/w\tbash\t\tpane\t-\tlogs\t-\t-\n"));
+        assert!(no_sessions("", false));
+        assert!(no_sessions(
+            "%1\tw:1.1\t/w\tbash\t\tpane\t-\tlogs\t-\t-\n",
+            false
+        ));
         assert!(!no_sessions(
             "%1\tw:1.1\t/w\tbash\t\tpane\t-\tlogs\t-\t-\n\
-             %2\tw:2.1\t/w\tclaude\t2.1\tidle\t-\tone\t-\t-\n"
+             %2\tw:2.1\t/w\tclaude\t2.1\tidle\t-\tone\t-\t-\n",
+            false
         ));
         // a host that stopped answering is still something the scan found
-        assert!(!no_sessions("ha:!\tha\t-\t-\t\tunknown\t-\tunreachable\n"));
-        let note: Vec<String> = empty_note(Mode::Panes, "", false, true, false, false, 0)
+        let down = "ha:!\tha\t-\t-\t\tunknown\t-\tunreachable\n";
+        assert!(!no_sessions(down, false));
+        // …but not under local only, where only this machine's sessions count
+        assert!(no_sessions(down, true));
+        assert!(no_sessions(
+            "ha:%4\td:1.1\t/w\tclaude\t2.1\tidle\t-\tthere\n",
+            true
+        ));
+        let note: Vec<String> = empty_note(Mode::Panes, "", false, true, false, false, 0, 0)
             .into_iter()
             .map(|l| l.to_string())
             .collect();
@@ -3116,29 +3316,34 @@ mod tests {
     #[test]
     fn the_label_says_which_list_and_what_is_on() {
         assert_eq!(
-            label(Mode::All, false, false, false, false),
+            label(Mode::All, false, false, false, false, false),
             " agent sessions "
         );
         assert_eq!(
-            label(Mode::Input, false, true, false, false),
+            label(Mode::Input, false, false, true, false, false),
             " waiting for an answer · live "
         );
         assert_eq!(
-            label(Mode::Outdated, false, false, false, false),
+            label(Mode::Outdated, false, false, false, false, false),
             " running outdated code "
         );
         assert_eq!(
-            label(Mode::Background, false, false, false, false),
+            label(Mode::Background, false, false, false, false, false),
             " running background work "
         );
         assert_eq!(
-            label(Mode::Dead, false, true, true, false),
+            label(Mode::Dead, false, false, true, true, false),
             " past sessions · live · ⌕ "
         );
         // the order goes straight after the name, since it describes that list
         assert_eq!(
-            label(Mode::Dead, true, true, true, false),
+            label(Mode::Dead, true, false, true, true, false),
             " past sessions · by date · live · ⌕ "
+        );
+        // local only says which rows the list holds, so it goes beside the order
+        assert_eq!(
+            label(Mode::All, true, true, true, false, false),
+            " agent sessions · by date · local · live "
         );
     }
 
@@ -3273,6 +3478,32 @@ mod tests {
         a.by_date = false;
         a.rebuild();
         assert_eq!((on(&a), a.sel), ("dead:claude:/o.jsonl", 0));
+    }
+
+    /// ctrl-f leaves every other host's rows out of every list and puts them
+    /// back on the second press, with no fetch in between: the cursor stays on
+    /// a session still listed, and a list it empties counts what it hid.
+    #[test]
+    fn ctrl_f_keeps_only_this_machines_rows() {
+        let mut a = app("%1\ta:1.1\t/h\tclaude\t1\tidle\t-\there\n\
+                         ha:%4\td:1.1\t/h\tclaude\t1\trun\t-\tover there\n\
+                         lap:!\tlap\t-\t-\t\tunknown\t-\tlap did not answer\n\
+                         %2\tb:1.1\t/h\tclaude\t1\tidle\t-\talso here");
+        assert_eq!(ids(&a).len(), 4);
+        assert!(a.focus("%2"));
+        a.local = true;
+        a.rebuild();
+        assert_eq!(ids(&a), ["%1", "%2"]);
+        assert_eq!(on(&a), "%2", "the cursor stays on its session");
+        assert_eq!(a.far_hits, 0, "nothing to count while rows are listed");
+        a.mode = Mode::Run;
+        a.rebuild();
+        assert!(ids(&a).is_empty(), "the switch rides the Tab");
+        assert_eq!(a.far_hits, 1, "the one working session is over there");
+        a.local = false;
+        a.rebuild();
+        assert_eq!(ids(&a), ["ha:%4"]);
+        assert_eq!(a.far_hits, 0);
     }
 
     /// Every list sorts by date, not only the idle and past ones it started on,
@@ -3498,7 +3729,7 @@ mod tests {
         a.rebuild();
         assert_eq!(ids(&a), ["%1", "%3", "%4", "%5"]);
         assert_eq!(
-            label(Mode::Run, false, false, false, false),
+            label(Mode::Run, false, false, false, false, false),
             " working or running background work "
         );
         a.mode = Mode::Idle;
@@ -3548,17 +3779,20 @@ mod tests {
     /// nothing is worse than a shorter header.
     #[test]
     fn the_header_advertises_only_bound_keys() {
-        let bare = header(false, false, false, false, false);
+        let bare = header(false, false, false, false, false, false);
         assert!(!bare.contains("f7"));
         assert!(!bare.contains("resume"));
         assert!(!bare.contains("f3"));
-        assert!(header(true, false, false, false, false).contains("f7: restart"));
-        assert!(header(false, true, false, false, false).contains("enter: switch/resume"));
-        assert!(header(false, false, true, true, false).contains("(on)"));
-        assert!(!header(false, false, true, false, false).contains("(on)"));
+        assert!(header(true, false, false, false, false, false).contains("f7: restart"));
+        assert!(header(false, true, false, false, false, false).contains("enter: switch/resume"));
+        assert!(header(false, false, true, true, false, false).contains("(on)"));
+        assert!(!header(false, false, true, false, false, false).contains("(on)"));
         // sort by date is bound on every list, so every header says it
         assert!(bare.contains("f4: sort by date") && !bare.contains("(on)"));
-        assert!(header(false, false, false, false, true).contains("f4: sort by date (on)"));
+        assert!(header(false, false, false, false, true, false).contains("f4: sort by date (on)"));
+        // local only is bound on every list too, and says when it is on
+        assert!(bare.ends_with("f10: local only"));
+        assert!(header(false, false, false, false, false, true).ends_with("f10: local only (on)"));
     }
 
     /// Each function key is the chord it stands in for, and the header names no
@@ -3573,6 +3807,7 @@ mod tests {
             (6, 'o'),
             (7, 'x'),
             (9, 'u'),
+            (10, 'f'),
         ];
         for (n, c) in pairs {
             assert_eq!(chord_of(KeyCode::F(n)), Some(c), "f{n}");
@@ -3581,7 +3816,7 @@ mod tests {
         assert_eq!(chord_of(KeyCode::F(8)), None, "F8 is its own action");
         assert_eq!(chord_of(KeyCode::Char('r')), None);
 
-        let full = header(true, true, true, false, false);
+        let full = header(true, true, true, false, false, false);
         for n in 1..=12u8 {
             if full.contains(&format!("f{n}:")) {
                 assert!(

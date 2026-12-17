@@ -707,6 +707,34 @@ fn host_label(host: &str, names: &HashMap<String, String>) -> String {
     }
 }
 
+/// The atuin ids of the threads another host recorded, which the picker's
+/// local-only switch leaves off the past list.
+///
+/// **Only what is known to be elsewhere**: a thread atuin names no host for (an
+/// atuin before 18.24.4) is kept, and so is every thread when this host's own
+/// id cannot be found, since then none can be placed. Hiding those would hide
+/// this machine's own threads of an agent taimux has no reader for, Pi's.
+/// atuin keeps the host that FIRST recorded a thread, so a conversation started
+/// here and carried on elsewhere still counts as this host's.
+pub fn recorded_elsewhere() -> HashSet<String> {
+    let threads = all();
+    if threads.is_empty() {
+        return HashSet::new();
+    }
+    let Some(here) = own_host() else {
+        return HashSet::new();
+    };
+    elsewhere_of(&threads, &here)
+}
+
+fn elsewhere_of(threads: &[Thread], here: &str) -> HashSet<String> {
+    threads
+        .iter()
+        .filter(|t| !t.host.is_empty() && t.host != here)
+        .map(|t| t.id.clone())
+        .collect()
+}
+
 /// For every thread whose host atuin names, by atuin id, the label its row
 /// shows where a version would be.
 pub fn host_labels() -> HashMap<String, String> {
@@ -1297,6 +1325,21 @@ mod tests {
             host: host.into(),
             ..Thread::default()
         }
+    }
+
+    /// Elsewhere is a host atuin names that is not this one: a thread with no
+    /// host could be this machine's, so it is never counted as another's.
+    #[test]
+    fn only_a_thread_another_host_recorded_is_elsewhere() {
+        let here = "0189f31a1b5e76a7ad199c5e41341acf";
+        let ha = "0189f306f8211b7b891de1e30d1c0e70";
+        let threads = [
+            live("a", "claude", "/w", 1, ha),
+            live("b", "pi", "/w", 1, here),
+            live("c", "claude", "/w", 1, ""),
+        ];
+        let far = elsewhere_of(&threads, here);
+        assert_eq!(far, ["a".to_string()].into());
     }
 
     /// The newest of that agent's threads in that directory that has spoken

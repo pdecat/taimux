@@ -42,7 +42,8 @@ says *where* the session is sits behind it, costing it no width, aligned in colu
 of its own, and is the first thing a row too long for the window truncates away.
 
 A pane that is an `ssh` into another box's tmux brings **that** server's sessions
-into the same list, labelled by host, with no configuration at all: see
+into the same list, labelled by host, with no configuration at all, and `F10`
+(`Ctrl-f`) takes every other host's rows off it again: see
 [Sessions on other hosts](#sessions-on-other-hosts). And every other pane, a
 shell, an editor, a log being followed, has a list of its own: see
 [Every pane](#every-pane).
@@ -78,6 +79,7 @@ ones. Same pane scan, same reading of what each session is doing. See
 - [Carrying a conversation into another agent](#carrying-a-conversation-into-another-agent)
 - [atuin threads](#atuin-threads)
 - [Sessions on other hosts](#sessions-on-other-hosts)
+  - [Only this machine](#only-this-machine)
 - [Putting a Claude Code session back](#putting-a-claude-code-session-back)
   - [`taimux restart`](#taimux-restart)
   - [Restarting a background session](#restarting-a-background-session)
@@ -684,6 +686,7 @@ Inside the picker:
 | type           | filter on what each row shows, and on [what was said inside each session](#searching-what-a-session-said) |
 | `F3` / `Ctrl-t` | stop searching what was said, or start again, in the list on screen |
 | `F4` / `Ctrl-s` | switch [any list](#what-a-session-is-doing), the [past](#newest-first-or-best-match-first) one included, between newest first by when each session last said something (how it opens, unless `TAIMUX_BY_DATE=0`) and its own order |
+| `F10` / `Ctrl-f` | [local only](#only-this-machine): take every other host's sessions off every list, the past one included, or put them back (it opens with them, unless `TAIMUX_LOCAL=1`) |
 | `↑` / `↓`      | move (wraps around at the ends) |
 | `Ctrl-j` / `Ctrl-k` | same, and `Ctrl-n` / `Ctrl-p` too |
 | `PgUp` / `PgDn`| move a screenful (stops at the ends, it does not wrap) |
@@ -1496,7 +1499,8 @@ only ever asks another host about its panes. Threads only atuin has join the
 list among this machine's, as `dead:atuin:<atuin id>` rows: another machine's
 conversations, and those of an agent taimux has no reader for. The agent column
 shows their agent, and the version column the host they were recorded on
-(`claude @ha`), or `atuin` where atuin does not say. Left out:
+(`claude @ha`), or `atuin` where atuin does not say. `F10` takes the ones from
+other hosts off the list ([only this machine](#only-this-machine)). Left out:
 
 - a thread whose session is on this disk, which is already on the list under its
   own agent, unless atuin's copy said something more than five minutes after
@@ -1612,7 +1616,7 @@ the same fact: the pane's connection already exists. Its `ControlMaster` is warm
 so a fetch is a tenth of a second rather than a handshake; the host drops off the
 list when its pane goes; and it arrives with its jump target already identified,
 because the pane it was found in *is* the way back to it. `TAIMUX_REMOTE=0`
-turns the whole thing off.
+turns the whole thing off, while `F10` (below) only hides it.
 
 Each host is asked about **itself**, with `taimux list`. Nothing reaches in: the
 hook state, the screen reading, the version, the transcript are all resolved on
@@ -1710,6 +1714,34 @@ by hand cannot be told from a plain login shell and is not found; launching the
 attach from the ssh command line is what makes it visible. And version staleness
 is judged against the launcher on *this* box, so a remote version is reported but
 never painted yellow: that host's own taimux is the one that knows.
+
+### Only this machine
+
+**`F10`** (`Ctrl-f`) takes every row about another machine off the list, and a
+second press puts them back: the sessions over ssh, the row a host that stopped
+answering keeps, and in the [past list](#past-sessions) the conversations
+[atuin](#atuin-threads) recorded on another host. The border says `local` while
+it is on. It is one switch for every list, holding through `Tab` and across a
+[resize](#a-terminal-that-changes-size), as `Ctrl-s` does, and the cursor stays
+on the session it was on wherever that session is still listed.
+
+It is a filter, not `TAIMUX_REMOTE=0`: the other hosts are still asked on every
+refresh, behind it, so the second press shows them at once rather than after a
+round of ssh. A list it empties says how many rows it is hiding and names the
+key, since an empty list with the switch forgotten on reads exactly like a
+machine with nothing running. Set `TAIMUX_LOCAL=1` (in the environment, or the
+keybinding) to open with it on.
+
+In the past list, only a conversation atuin **names** another host for goes.
+One atuin recorded here stays, a Pi conversation included, though only atuin
+can list those. So does one atuin names no host for (an atuin before 18.24.4),
+since nothing says it is elsewhere. atuin keeps the host that first recorded a
+thread, so a conversation started here and carried on on another machine still
+counts as this one's.
+
+| variable | default | |
+|---|---|---|
+| `TAIMUX_LOCAL` | `0` | `1` opens the picker with only this machine on, `F10` still switching |
 
 ## Putting a Claude Code session back
 

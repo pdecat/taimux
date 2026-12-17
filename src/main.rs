@@ -764,6 +764,10 @@ fn restored_state() -> taimux_cli::tui::State {
         // A reopen always says, so a ctrl-s from before the resize holds.
         by_date: taimux_core::env::var("TAIMUX_STATE_BY_DATE")
             .map_or_else(taimux_cli::tui::by_date_default, |v| v == "1"),
+        // Absent means an ordinary open, every host's sessions on it unless
+        // TAIMUX_LOCAL=1. A reopen always says, so a ctrl-f holds as ctrl-s does.
+        local: taimux_core::env::var("TAIMUX_STATE_LOCAL")
+            .map_or_else(taimux_cli::tui::local_default, |v| v == "1"),
         // Absent means an ordinary open, where the preview is on.
         preview: taimux_core::env::var("TAIMUX_STATE_PREVIEW").is_none_or(|v| v == "1"),
         on: get("TAIMUX_STATE_ON"),
@@ -798,11 +802,12 @@ fn reopen_popup(exe: &str, cur: &str, state: &taimux_cli::tui::State) {
     let _ = std::fs::write(
         &path,
         format!(
-            "mode\t{}\nsearch\t{}\nsearch_past\t{}\nby_date\t{}\npreview\t{}\non\t{}\nquery\t{}\n",
+            "mode\t{}\nsearch\t{}\nsearch_past\t{}\nby_date\t{}\nlocal\t{}\npreview\t{}\non\t{}\nquery\t{}\n",
             state.mode,
             state.search as u8,
             state.search_past as u8,
             state.by_date as u8,
+            state.local as u8,
             state.preview as u8,
             state.on,
             state.query.replace(['\n', '\r'], " "),
@@ -923,6 +928,8 @@ fn repopup(client: &str, cur: &str) -> i32 {
                 &format!("TAIMUX_STATE_SEARCH_PAST={}", field("search_past")),
                 "-e",
                 &format!("TAIMUX_STATE_BY_DATE={}", field("by_date")),
+                "-e",
+                &format!("TAIMUX_STATE_LOCAL={}", field("local")),
                 "-e",
                 &format!("TAIMUX_STATE_PREVIEW={}", field("preview")),
                 "-e",
@@ -1762,6 +1769,7 @@ fn main() {
                 background: a.iter().any(|x| x == "--background"),
                 with_background: a.iter().any(|x| x == "--with-background"),
                 panes: a.iter().any(|x| x == "--panes"),
+                local: a.iter().any(|x| x == "--local"),
                 query: &query,
                 snips: pairs("TAIMUX_SNIPS"),
                 ptitles: pairs("TAIMUX_PTITLES"),
