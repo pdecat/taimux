@@ -239,9 +239,7 @@ impl Listed {
     /// digit in it says nothing either: a prompt that sets one to `_` was found
     /// doing it on a dozen panes at once.
     fn summary(&self) -> &str {
-        let t = self.title.trim();
-        let short = self.host.split('.').next().unwrap_or("");
-        if !t.chars().any(char::is_alphanumeric) || t == self.host || t == short {
+        if untitled(&self.title, &self.host) {
             &self.window
         } else {
             &self.title
@@ -373,6 +371,30 @@ impl Recorded {
     }
 }
 
+/// Whether a pane's title says nothing of its own.
+///
+/// tmux titles every pane with the host name until a program says otherwise,
+/// so a pane nothing has titled reads as the machine it is on, which every such
+/// row would then say. A title with no letter or digit in it says nothing
+/// either: a prompt that sets one to `_` was found doing it on a dozen panes at
+/// once.
+fn untitled(title: &str, host: &str) -> bool {
+    let t = title.trim();
+    let short = host.split('.').next().unwrap_or("");
+    !t.chars().any(char::is_alphanumeric) || (!host.is_empty() && (t == host || t == short))
+}
+
+/// The name tmux titles a pane with until something sets one: this machine's
+/// hostname, which is what `#{host}` gives, and not `TAIMUX_HOST`.
+fn local_host() -> &'static str {
+    static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        std::fs::read_to_string("/proc/sys/kernel/hostname")
+            .map(|h| h.trim().to_string())
+            .unwrap_or_default()
+    })
+}
+
 /// The title a row carries: the pane's own, or, for a pane that publishes none,
 /// the one its conversation recorded.
 ///
@@ -381,8 +403,17 @@ impl Recorded {
 /// to fill those in itself, from its own host's index, which knows only its
 /// own host's panes: every such row from another host came up blank. Filled in
 /// here, on the host that has the pane, it travels in the row.
-fn row_title(title: &str, id: &str, recorded: &mut dyn FnMut(&str) -> Option<String>) -> String {
-    if !title.trim().is_empty() {
+///
+/// "None" includes the host name tmux puts there by default. Read as a title,
+/// it named a `claude attach` pane on pdecatlttd `FR-LAP877777777`, its asset
+/// tag, while the index had the session's real title recorded for that pane.
+fn row_title(
+    title: &str,
+    id: &str,
+    host: &str,
+    recorded: &mut dyn FnMut(&str) -> Option<String>,
+) -> String {
+    if !untitled(title, host) {
         return title.to_string();
     }
     recorded(id)
@@ -469,7 +500,7 @@ fn row_of(
     let (id, target, cwd, agent) = (f[0], f[1], f[2], f[3]);
     let pid: i32 = f[4].parse().unwrap_or(0);
     let argv = f[5];
-    let title = row_title(f[6], id, recorded);
+    let title = row_title(f[6], id, local_host(), recorded);
 
     let screen = match captures.get(id) {
         Some(c) => c.clone(),
@@ -726,20 +757,49 @@ mod tests {
             (id == "%47").then(|| "inventorying: http2-access".to_string())
         };
         assert_eq!(
-            row_title("", "%47", &mut recorded),
+            row_title("", "%47", "box", &mut recorded),
             "inventorying: http2-access"
         );
         assert_eq!(
-            row_title("  ", "%47", &mut recorded),
+            row_title("  ", "%47", "box", &mut recorded),
             "inventorying: http2-access"
         );
         // nothing recorded for it: blank, as before
-        assert_eq!(row_title("", "%48", &mut recorded), "");
+        assert_eq!(row_title("", "%48", "box", &mut recorded), "");
         // a title of its own stands, and nothing is looked up for it
-        assert_eq!(row_title("✳ its own", "%47", &mut recorded), "✳ its own");
+        assert_eq!(
+            row_title("✳ its own", "%47", "box", &mut recorded),
+            "✳ its own"
+        );
         assert_eq!(asked, ["%47", "%47", "%48"]);
         // a recorded title that would break the row is not used
-        assert_eq!(row_title("", "%1", &mut |_| Some("a\tb".into())), "");
+        assert_eq!(row_title("", "%1", "box", &mut |_| Some("a\tb".into())), "");
+    }
+
+    /// tmux titles a pane with the host name until something sets one, which
+    /// is no title at all: pdecatlttd's attach pane read `FR-LAP877777777`,
+    /// its asset tag, with the session's real title recorded for it.
+    #[test]
+    fn the_host_name_tmux_titles_a_pane_with_is_no_title() {
+        let mut recorded =
+            |id: &str| (id == "%161").then(|| "claranet-ai: litellm-upgrade-plan".to_string());
+        let host = "FR-LAP877777777";
+        assert_eq!(
+            row_title(host, "%161", host, &mut recorded),
+            "claranet-ai: litellm-upgrade-plan"
+        );
+        // the short form of a dotted host name, too
+        assert_eq!(
+            row_title("box", "%161", "box.example.com", &mut recorded),
+            "claranet-ai: litellm-upgrade-plan"
+        );
+        // nothing recorded: the host name stays, as before, rather than blank
+        assert_eq!(row_title(host, "%9", host, &mut recorded), host);
+        // a title that only contains the host name is a real one
+        assert_eq!(
+            row_title("✳ FR-LAP877777777 setup", "%161", host, &mut recorded),
+            "✳ FR-LAP877777777 setup"
+        );
     }
 
     #[test]
