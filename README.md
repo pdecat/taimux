@@ -677,7 +677,8 @@ is how an older binding catches up.
 - **`F1`**: same, but with no prefix, handy from phone SSH clients like
   ConnectBot where the `C-a` chord is awkward. (Root binding, so `F1` is
   intercepted by tmux instead of reaching the focused program.)
-- **`taimux`**: open the picker inline in the current pane.
+- **`taimux pick`**: open the picker inline in the current pane (bare `taimux`
+  prints its commands).
 
 Inside the picker:
 
