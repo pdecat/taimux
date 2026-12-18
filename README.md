@@ -1686,6 +1686,14 @@ That is also why `list` is deliberately local-only: it is the wire format, so a
 host answering with remotes of its own is what would make a cycle (two boxes
 ssh'd into each other) possible, and it simply cannot.
 
+**However the ssh lands**, the answer is the same. The far side's `taimux` can
+start with next to no environment: Tailscale SSH runs a command with no locale
+and no `XDG_RUNTIME_DIR`. So every tmux it runs gets `-u`, because tmux turns the
+tabs of a listing into `_` for a client it does not take for UTF-8, and a host
+reached that way used to answer with no rows at all. It also looks for its state
+under `/run/user/<uid>` when the variable is missing, which is where its own
+sessions put their index.
+
 Being the wire format, it also keeps its shape. A picker keeps only rows of the
 fields it knows and says "its taimux answers in another format" for the rest, so
 `list` prints the eight every taimux reads, the ninth, when each session last

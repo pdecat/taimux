@@ -9,7 +9,7 @@
 //! Nothing here is configurable except the socket, and that only so the test
 //! suite can point a client at a path nothing is listening on.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::env;
 
@@ -17,15 +17,45 @@ use crate::env;
 ///
 /// `XDG_RUNTIME_DIR` first, which on a normal login is a tmpfs the session owns
 /// and the system clears on logout: exactly right for hook state and a socket,
-/// neither of which should outlive the session that made them. `TMPDIR` then
-/// `/tmp` are the fallbacks for a context that has no session, such as a cron
-/// job or a container.
+/// neither of which should outlive the session that made them.
+///
+/// Then `/run/user/<uid>`, the directory systemd would have named, when it is
+/// there and ours. Not every way in sets the variable: Tailscale SSH starts a
+/// remote command without it, so another host's `index-dump` read an empty
+/// `/tmp/taimux` and answered nothing, while this host's own sessions had
+/// indexed 8 MB under `/run/user`. A host answers about itself from whatever
+/// shell its caller lands in, so it has to find its state from any of them.
+///
+/// `TMPDIR` then `/tmp` are the fallbacks for a context that has no session at
+/// all, such as a container.
 pub fn runtime_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .or_else(|| std::env::var_os("TMPDIR"))
+    runtime_base(Path::new("/run/user")).join("taimux")
+}
+
+/// [`runtime_dir`]'s answer, less the `taimux`, with systemd's root passed in
+/// so a test is not at the mercy of the machine it runs on.
+fn runtime_base(run_user: &Path) -> PathBuf {
+    if let Some(x) = std::env::var_os("XDG_RUNTIME_DIR") {
+        return PathBuf::from(x);
+    }
+    if let Some(d) = own_dir_under(run_user) {
+        return d;
+    }
+    std::env::var_os("TMPDIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    base.join("taimux")
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+/// `<root>/<uid>`, when it is a directory this user owns. The owner is checked,
+/// not assumed: a directory someone else made under that name is no place for
+/// this user's socket.
+fn own_dir_under(root: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    // /proc/self belongs to the effective uid, which is what owns the files.
+    let uid = std::fs::metadata("/proc/self").ok()?.uid();
+    let d = root.join(uid.to_string());
+    let m = std::fs::metadata(&d).ok()?;
+    (m.is_dir() && m.uid() == uid).then_some(d)
 }
 
 /// The daemon's socket.
@@ -44,22 +74,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_runtime_dir_prefers_xdg_then_tmpdir_then_tmp() {
+    fn the_runtime_dir_prefers_xdg_then_run_user_then_tmpdir_then_tmp() {
         let _g = env::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (xdg, tmp) = (
             std::env::var_os("XDG_RUNTIME_DIR"),
             std::env::var_os("TMPDIR"),
         );
+        // A stand-in for /run/user, holding a directory named after this uid.
+        let root = std::env::temp_dir().join(format!("taimux-run-user-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let uid = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata("/proc/self").unwrap().uid()
+        };
+        let mine = root.join(uid.to_string());
+        std::fs::create_dir_all(&mine).unwrap();
 
         std::env::set_var("XDG_RUNTIME_DIR", "/run/user/9");
         std::env::set_var("TMPDIR", "/var/tmp");
+        assert_eq!(runtime_base(&root), PathBuf::from("/run/user/9"));
         assert_eq!(runtime_dir(), PathBuf::from("/run/user/9/taimux"));
 
+        // No XDG_RUNTIME_DIR, the way Tailscale SSH starts a command: the
+        // directory systemd made for this user is found anyway.
         std::env::remove_var("XDG_RUNTIME_DIR");
-        assert_eq!(runtime_dir(), PathBuf::from("/var/tmp/taimux"));
+        assert_eq!(runtime_base(&root), mine);
+
+        // …and only when it is there.
+        let nowhere = root.join("nowhere");
+        assert_eq!(runtime_base(&nowhere), PathBuf::from("/var/tmp"));
 
         std::env::remove_var("TMPDIR");
-        assert_eq!(runtime_dir(), PathBuf::from("/tmp/taimux"));
+        assert_eq!(runtime_base(&nowhere), PathBuf::from("/tmp"));
+
+        // A plain FILE under that name is not a directory to put a socket in.
+        std::fs::remove_dir(&mine).unwrap();
+        std::fs::write(&mine, b"").unwrap();
+        assert_eq!(runtime_base(&root), PathBuf::from("/tmp"));
+        let _ = std::fs::remove_dir_all(&root);
 
         match xdg {
             Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
