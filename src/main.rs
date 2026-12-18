@@ -916,7 +916,7 @@ fn repopup(client: &str, cur: &str) -> i32 {
     // accepted and then dropped, with tmux reporting success either way.
     std::thread::sleep(Duration::from_millis(250));
     for _ in 0..6 {
-        let ok = Command::new("tmux")
+        let ok = taimux_core::tmux::command()
             .args([
                 "display-popup",
                 "-c",

@@ -7,7 +7,6 @@
 
 use crate::proc::Foreground;
 use std::collections::HashMap;
-use std::process::Command;
 
 /// The agent a foreground argv names, or None.
 ///
@@ -162,7 +161,7 @@ pub fn agent_row(pane: &Pane, fg: &[Foreground]) -> Option<String> {
 /// The only fork left on this path. tmux offers no other way in; control mode
 /// would remove even this, which is the obvious next step.
 pub fn tmux_panes() -> Vec<Pane> {
-    let out = Command::new("tmux")
+    let out = crate::tmux::command()
         .args([
             "list-panes",
             "-a",

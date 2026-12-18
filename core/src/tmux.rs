@@ -14,10 +14,27 @@
 use crate::env;
 use std::process::Command;
 
+/// Every tmux this tool runs, started with `-u`.
+///
+/// tmux decides whether a command client speaks UTF-8 from `LC_ALL`,
+/// `LC_CTYPE` and `LANG`, and prints a client that does not the output of a
+/// `-F` format with every TAB turned into `_` and every non-ASCII character
+/// too. Every listing here is tab-separated, so that client gets lines that
+/// split into one field, and every pane fails to parse: `list` answers with no
+/// rows at all and still exits 0. Tailscale SSH starts a remote command with no
+/// locale (OpenSSH forwards `LANG`), so a host reached through it vanished from
+/// every other host's picker, silently. `-u` makes tmux treat the client as
+/// UTF-8 whatever the locale says, which keeps tabs and titles intact.
+pub fn command() -> Command {
+    let mut c = Command::new("tmux");
+    c.arg("-u");
+    c
+}
+
 /// Run tmux and hand back stdout, trimmed of its trailing newline. `None` when
 /// tmux refuses, which for a pane id usually means the pane has gone.
 pub fn ask(args: &[&str]) -> Option<String> {
-    let out = Command::new("tmux").args(args).output().ok()?;
+    let out = command().args(args).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -32,7 +49,7 @@ pub fn ask(args: &[&str]) -> Option<String> {
 /// pane that has gone between the list and the keypress is an ordinary race, and
 /// the switch below checks the pane exists first anyway.
 pub fn run(args: &[&str]) -> bool {
-    Command::new("tmux")
+    command()
         .args(args)
         .status()
         .map(|s| s.success())
@@ -46,7 +63,7 @@ pub fn run(args: &[&str]) -> bool {
 /// lines are part of the picture. Trimming them cost the preview a line against
 /// the bash version, which piped the capture straight through and so kept them.
 pub fn ask_raw(args: &[&str]) -> Option<String> {
-    let out = Command::new("tmux").args(args).output().ok()?;
+    let out = command().args(args).output().ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
@@ -325,7 +342,7 @@ pub fn preview_dead(id: &str, query: &str) -> String {
 /// the daemon exists.
 pub fn capture(pane_id: &str) -> Option<String> {
     let out = crate::stat::capture(|| {
-        Command::new("tmux")
+        command()
             .args(["capture-pane", "-p", "-t", pane_id])
             .output()
     })

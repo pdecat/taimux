@@ -123,6 +123,7 @@ else
   IBLOG="$TMP/ibinds"
   cat > "$IFT/tmux" <<'FAKEI'
 #!/usr/bin/env bash
+[ "$1" = -u ] && shift   # taimux starts every tmux with -u: see the no-locale section
 # show-options out of the two variables, everything else to the log. "unset"
 # means the option was never set, which is different from set-to-empty: empty
 # means "do not bind that key" and must not fall back to the default.
@@ -262,6 +263,7 @@ if [ -x "$XBIN0" ]; then
   FT="$TMP/ft"; mkdir -p "$FT"
   cat > "$FT/tmux" <<'FAKE'
 #!/usr/bin/env bash
+[ "$1" = -u ] && shift   # taimux starts every tmux with -u: see the no-locale section
 printf '%s\n' "$*" >> "$TMUXLOG"
 case "$*" in
   *"#{session_name}:"*)      printf 'work:1.1   /home/u/proj/web\n' ;;
@@ -563,6 +565,7 @@ FAKETMUX="$TMP/faketmux"; mkdir -p "$FAKETMUX"
 TMUXLOG="$TMP/tmux.log"
 cat > "$FAKETMUX/tmux" <<'FAKED'
 #!/usr/bin/env bash
+[ "$1" = -u ] && shift   # taimux starts every tmux with -u: see the no-locale section
 printf 'tmux %s\n' "$*" >> "$TMUXLOG"
 case "$*" in
   *"#{session_name}"*)       printf 'fakesess\n' ;;
@@ -1865,6 +1868,7 @@ else
   # turn in flight, which is what the small screen could not say either way.
   cat > "$ZH/ft/tmux" <<'ZFAKE'
 #!/usr/bin/env bash
+[ "$1" = -u ] && shift   # taimux starts every tmux with -u: see the no-locale section
 printf '%s\n' "$*" >> "$TMUXLOG"
 case "$*" in
   *"#{pane_tty}"*)           printf '%s\t%%01\tz:1.1\t%s\tclaude\tproj: a short pane\n' "$ZTTY" "$ZCWD" ;;
@@ -1940,6 +1944,7 @@ else
   # `run`: what the screen corrects to idle on its own.
   cat > "$CSH/ft/tmux" <<'CSFAKE'
 #!/usr/bin/env bash
+[ "$1" = -u ] && shift   # taimux starts every tmux with -u: see the no-locale section
 case "$*" in
   *"#{pane_tty}"*) printf '%s\t%%09\ts:1.1\t%s\tclaude\tproj: own status\n' "$CSTTY" "$TMP" ;;
 esac
@@ -2697,6 +2702,61 @@ else
   eq "moving the cursor puts the preview back"           "line-38" "$(shi)"
   eq "…and nothing was written to stdout"                "" "$(cat "$ST/chosen" 2>/dev/null)"
   stmux kill-server 2>/dev/null
+fi
+
+# ============================================================================
+section "tmux: a caller with no locale and no TMUX still gets every pane"
+# ============================================================================
+# tmux prints a `-F` listing to a client it does not take for UTF-8 with every
+# TAB turned into `_`, and non-ASCII too. It takes a client for UTF-8 when it
+# runs inside tmux (TMUX is set) or when LC_ALL, LC_CTYPE or LANG says so, which
+# is why nothing run from a pane ever saw this. Every listing taimux asks for is
+# tab-separated, so such a caller got lines that split into one field, no pane
+# parsed, and `list` answered `ok` with no rows. Tailscale SSH runs a remote
+# command with neither, so on 2026-12-17 a host reached through it dropped out
+# of every other host's picker without a word. taimux starts every tmux with
+# `-u`. This pins that against a REAL server, since a fake tmux would happily
+# print the tab.
+#
+# The server is reached through TMUX_TMPDIR rather than TMUX, because TMUX is
+# the very thing that hides the bug, and it is only ever stopped by its explicit
+# `-S` path: TMUX_TMPDIR alone does not isolate a server from a caller that has
+# TMUX set, and a `kill-server` that trusted it once took the workspace down.
+LBIN="$HERE/../target/release/taimux"
+if [ ! -x "$LBIN" ]; then
+  skip "listing with no locale (no taimux built; run just build)"
+elif ! command -v tmux >/dev/null 2>&1; then
+  skip "listing with no locale (no tmux here to list)"
+else
+  LDIR="$(mktemp -d "${TMPDIR:-/tmp}/tl.XXXXXX")"
+  mkdir -m 700 "$LDIR/tmux-$(id -u)"
+  LSOCK="$LDIR/tmux-$(id -u)/default"
+  # No locale and no TMUX, the way Tailscale SSH starts a command.
+  lenv() { env -u TMUX -u LC_ALL -u LC_CTYPE -u LANG TMUX_TMPDIR="$LDIR" "$@"; }
+  if [ "${#LSOCK}" -gt 100 ]; then
+    skip "listing with no locale (TMPDIR too long for a socket path)"
+  elif ! lenv tmux -f /dev/null -S "$LSOCK" new-session -d -s loc -n 'fenêtre' \
+         -x 80 -y 24 "sleep 300" 2>/dev/null; then
+    skip "listing with no locale (could not start a tmux server)"
+  else
+    LPANE="$(lenv tmux -S "$LSOCK" display-message -p -t loc '#{pane_id}')"
+    # The premise first: without -u, this tmux mangles the separator here. A
+    # tmux that does not would make the check below pass for no reason at all.
+    LRAW="$(lenv tmux -S "$LSOCK" list-panes -a -F "#{pane_id}$(printf '\t')x")"
+    if [ "$LRAW" = "$LPANE"$'\t'x ]; then
+      skip "listing with no locale (this tmux keeps the tab anyway, nothing to pin)"
+    else
+      eq "a bare tmux with no locale turns the tab into _ (the premise)" \
+         "${LPANE}_x" "$LRAW"
+      LROWS="$(lenv TAIMUX_DAEMON=0 "$LBIN" list-local --panes 2>/dev/null)"
+      eq "taimux still lists the pane, its fields split on tabs" "1" \
+         "$(printf '%s\n' "$LROWS" | awk -F'\t' -v p="$LPANE" '$1==p && $6=="pane"' | wc -l)"
+      eq "…and a non-ASCII window name comes through whole" "1" \
+         "$(printf '%s\n' "$LROWS" | grep -c 'fenêtre')"
+    fi
+    lenv tmux -S "$LSOCK" kill-server 2>/dev/null
+  fi
+  rm -rf "$LDIR"
 fi
 
 # ============================================================================
