@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.33.1](https://github.com/pdecat/taimux/compare/v0.33.0...v0.33.1) (2026-12-18)
+
+
+### Bug fixes
+
+* a host reached over Tailscale SSH lists its sessions again ([da1ad3f](https://github.com/pdecat/taimux/commit/da1ad3f6034ccb2558100e5a69b742ab536b2989))
+* a host reached without XDG_RUNTIME_DIR answers from its own index ([fb2ded3](https://github.com/pdecat/taimux/commit/fb2ded37893bd48eeda7f3c6bc837ddac560b6aa))
+
 ## [0.33.0](https://github.com/pdecat/taimux/compare/v0.32.0...v0.33.0) (2026-12-17)
 
 
