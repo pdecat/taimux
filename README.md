@@ -1496,6 +1496,16 @@ an [atuin thread](#atuin-threads) and a
 [background session](#background-sessions-not-attached) get named windows the
 same way; a background session also goes back into its conversation's window.
 
+**Conversations that ended before any of this** are found in
+[tmux-resurrect](#taimux-resurrect)'s saves, which `taimux resurrect` fills
+with each claude pane's `--resume <transcript>`, next to its session, window
+index and the window's name. Each host reads every save once, on its first
+indexer pass with this version, oldest first so the newest says where each
+conversation was last, and `taimux places backfill [DIR]` does it again by
+hand. A save holds no ids, so what it seeds is matched by session and name
+only, and it never replaces a place recorded live. `taimux places` lists them
+all, newest first, saying which kind each one is.
+
 The record is forgotten once nothing could resume it: when its conversation's
 file is deleted, or, for a conversation kept in a database rather than a file,
 180 days after it was last seen. That runs at most once a day, and never by
@@ -2268,6 +2278,8 @@ should imitate neither.
   that cannot be read marks nothing rather than everything.
 - Other subcommands: `list` (machine-readable rows), `preview <pane_id>`,
   `switch <pane_id>`, `hook` (reads a hook payload on stdin),
+  `places` ([where each conversation last ran](#back-where-it-ran), and
+  `places backfill` to seed them from tmux-resurrect's saves),
   `bind` ([the bindings, in the running server only](#as-a-tmux-plugin-tpm--tpack)),
   `help`, and the
   three that put a Claude Code session back: `restart`, `resurrect`,

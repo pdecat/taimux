@@ -1425,6 +1425,68 @@ fn main() {
             taimux_daemon::indexer::prune();
             0
         }
+        // Where each conversation last ran, which Enter on its past row goes
+        // back to: one line each, `<agent> <key> <session>:<index> <window name>
+        // <seen>`. `backfill [DIR]` seeds the conversations that ended before
+        // anything recorded them, out of tmux-resurrect's saves, which every
+        // host also does by itself once, on its first indexer pass.
+        "places" => {
+            let a: Vec<String> = std::env::args().skip(2).collect();
+            match a.first().map(String::as_str) {
+                None => {
+                    let mut all: Vec<taimux_core::place::Place> =
+                        std::fs::read_dir(taimux_core::place::dir())
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+                            .filter_map(|t| taimux_core::place::Place::parse(&t))
+                            .collect();
+                    all.sort_by_key(|p| std::cmp::Reverse(p.at));
+                    for p in all {
+                        println!(
+                            "{}\t{}\t{}:{}\t{}{}\t{}",
+                            p.agent,
+                            p.key,
+                            p.session,
+                            p.index,
+                            p.name,
+                            if p.named { "" } else { " (automatic)" },
+                            if p.server.is_empty() {
+                                "resurrect save".to_string()
+                            } else {
+                                format!("live {}", p.window)
+                            }
+                        );
+                    }
+                    0
+                }
+                Some("backfill") => match a
+                    .get(1)
+                    .map(PathBuf::from)
+                    .or_else(taimux_core::place::resurrect_dir)
+                {
+                    None => {
+                        eprintln!("taimux places: no tmux-resurrect directory found, name one");
+                        1
+                    }
+                    Some(d) => {
+                        let (saves, wrote) = taimux_core::place::backfill(&d);
+                        println!(
+                            "{} conversation places seeded from {} saves in {}",
+                            wrote,
+                            saves,
+                            d.display()
+                        );
+                        0
+                    }
+                },
+                Some(other) => {
+                    eprintln!("taimux places: unknown argument {}", other);
+                    2
+                }
+            }
+        }
         // Rewrite a tmux-resurrect save so each claude pane comes back on the
         // conversation it was having. `-n` diffs instead of writing.
         "resurrect" => {
@@ -1908,6 +1970,8 @@ fn help() -> String {
          resurrect       rewrite a tmux-resurrect save to resume conversations\n\
          \n\
          index [--force] one indexing pass: transcripts, sessions, past rows\n\
+         places          where each conversation last ran, which Enter goes back to\n\
+         \x20               backfill [DIR]: seed them from tmux-resurrect's saves\n\
          hook            a session reporting its own turn boundary\n\
          serve           the collection daemon (socket: {})\n\
          \n\

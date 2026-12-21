@@ -13,7 +13,9 @@
 //! name, for every agent, each time the picker opens. Claude's `SessionStart`
 //! hook records the pane a session starts in, which covers a session the picker
 //! was never opened during. Both only ever record where a conversation IS, so
-//! the last one to write is the right one.
+//! the last one to write is the right one. A third source fills in the
+//! conversations that ended before either existed: tmux-resurrect's saves,
+//! read once per host (`backfill_once`), which never override a live record.
 //!
 //! **Under `XDG_STATE_HOME`, not the runtime directory.** The window a
 //! conversation ran in is worth most right after a reboot, when tmux-resurrect
@@ -151,6 +153,12 @@ pub fn save(p: &Place) -> bool {
             return false;
         }
     }
+    write(p)
+}
+
+/// Write a place, whatever is on disk: a rename over the old one.
+fn write(p: &Place) -> bool {
+    let f = file_for(&p.agent, &p.key);
     let Some(d) = f.parent() else { return false };
     if std::fs::create_dir_all(d).is_err() {
         return false;
@@ -246,7 +254,8 @@ pub fn prune() {
     let now = now();
     for e in rd.flatten() {
         let path = e.path();
-        if path == stamp {
+        // The stamps (`.pruned`, `.backfilled`) are not records.
+        if e.file_name().to_string_lossy().starts_with('.') {
             continue;
         }
         let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -478,6 +487,160 @@ pub fn window_name(agent: &str, key: &str, cwd: &str) -> String {
     match of(agent, key) {
         Some(p) if p.named && !p.name.is_empty() => p.name,
         _ => name_for(cwd, &std::env::var("HOME").unwrap_or_default(), agent),
+    }
+}
+
+// ---- what tmux-resurrect remembers, for conversations that ended before this.
+
+/// The places a tmux-resurrect save file holds: one per claude pane whose
+/// command resumes a conversation, which is what `taimux resurrect` writes into
+/// every save. No server and no ids, since those died with the server that
+/// saved it, so such a place is only ever matched by session and window name.
+///
+/// `window` lines carry the name and whether automatic-rename was on; `pane`
+/// lines carry the session, the window index and the command, field 11, behind
+/// the `:` resurrect puts there.
+pub fn from_resurrect(save: &str, at: i64) -> Vec<Place> {
+    let mut wins: std::collections::HashMap<(&str, &str), (&str, bool)> =
+        std::collections::HashMap::new();
+    for l in save.lines().filter(|l| l.starts_with("window\t")) {
+        let f: Vec<&str> = l.split('\t').collect();
+        if f.len() >= 8 {
+            let name = f[3].strip_prefix(':').unwrap_or(f[3]);
+            wins.insert((f[1], f[2]), (name, f[7] == "off"));
+        }
+    }
+    let mut out = Vec::new();
+    for l in save.lines().filter(|l| l.starts_with("pane\t")) {
+        let f: Vec<&str> = l.split('\t').collect();
+        if f.len() < 11 {
+            continue;
+        }
+        let cmd = f[10].strip_prefix(':').unwrap_or(f[10]);
+        if crate::panes::agent_of(cmd) != Some("claude") {
+            continue;
+        }
+        let Some(key) = resumed(cmd) else { continue };
+        let (name, named) = wins.get(&(f[1], f[2])).copied().unwrap_or(("", false));
+        out.push(Place {
+            at,
+            agent: "claude".into(),
+            key,
+            session: f[1].to_string(),
+            index: f[2].to_string(),
+            name: name.to_string(),
+            named,
+            ..Place::default()
+        });
+    }
+    out
+}
+
+/// The transcript a claude command line resumes: the word after `--resume` or
+/// `-r`, a path as `taimux resurrect` writes it, or a session id, which is
+/// looked up.
+fn resumed(cmd: &str) -> Option<String> {
+    let words: Vec<&str> = cmd.split_whitespace().collect();
+    let i = words.iter().position(|w| *w == "--resume" || *w == "-r")?;
+    let v = words.get(i + 1)?.trim_matches(|c| c == '\'' || c == '"');
+    if v.starts_with('/') {
+        return Some(v.to_string());
+    }
+    if v.is_empty() || v.starts_with('-') {
+        return None;
+    }
+    crate::conv::transcript_by_id(v).map(|t| t.to_string_lossy().into_owned())
+}
+
+/// Where tmux-resurrect keeps its saves: its `@resurrect-dir` option when tmux
+/// has one, else the first of its two defaults that exists.
+pub fn resurrect_dir() -> Option<PathBuf> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    if let Some(d) = crate::tmux::ask(&["show-options", "-gqv", "@resurrect-dir"])
+        .filter(|d| !d.trim().is_empty())
+    {
+        let d = d.trim();
+        let d = d
+            .strip_prefix("~/")
+            .map(|r| format!("{}/{}", home, r))
+            .unwrap_or_else(|| d.replace("$HOME", &home));
+        return Some(PathBuf::from(d));
+    }
+    let data = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| format!("{}/.local/share", home));
+    [
+        PathBuf::from(&home).join(".tmux/resurrect"),
+        PathBuf::from(data).join("tmux/resurrect"),
+    ]
+    .into_iter()
+    .find(|d| d.is_dir())
+}
+
+/// Seed the places of conversations that ended before anything recorded them,
+/// out of every save in `dir`, oldest first so the newest says where each one
+/// was last.
+///
+/// **A place recorded live always wins**, whatever the age of either: it names
+/// the server and the window id, which a save cannot. Otherwise a save replaces
+/// only an older place. Answers how many saves were read and how many places
+/// were written.
+pub fn backfill(dir: &Path) -> (usize, usize) {
+    let mut saves: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("tmux_resurrect_") && n.ends_with(".txt"))
+        })
+        .collect();
+    // The name carries the save's time, so it sorts the saves by it.
+    saves.sort();
+    let mut newest: std::collections::HashMap<String, Place> = std::collections::HashMap::new();
+    for save in &saves {
+        let at = std::fs::metadata(save)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs() as i64);
+        let text = std::fs::read_to_string(save).unwrap_or_default();
+        for p in from_resurrect(&text, at) {
+            newest.insert(p.key.clone(), p);
+        }
+    }
+    let mut wrote = 0;
+    for p in newest.values() {
+        let old = of(&p.agent, &p.key);
+        if old
+            .as_ref()
+            .is_some_and(|o| !o.server.is_empty() || o.at >= p.at)
+        {
+            continue;
+        }
+        if write(p) {
+            wrote += 1;
+        }
+    }
+    (saves.len(), wrote)
+}
+
+/// Backfill once per host, off a stamp, so a host seeds itself on the first
+/// indexer pass after it gets this version, and never again.
+pub fn backfill_once() {
+    let stamp = dir().join(".backfilled");
+    if stamp.exists() {
+        return;
+    }
+    if std::fs::create_dir_all(dir()).is_err() {
+        return;
+    }
+    let _ = std::fs::write(&stamp, b"");
+    if let Some(d) = resurrect_dir() {
+        backfill(&d);
     }
 }
 
@@ -784,5 +947,72 @@ mod tests {
             None
         );
         assert_eq!(shell_at("\t\t\t\t\t", &p, &bash, 4242), None);
+    }
+
+    const SAVE: &str = "\
+window\tmain\t2\t:had\t1\t:*\tlayout\toff
+window\tmain\t4\t:claude\t0\t:-\tlayout\ton
+pane\tmain\t2\t1\t:*\t1\ttitle\t:/w/had\t1\tclaude\t:command claude --permission-mode auto --resume /h/.claude/projects/p/a.jsonl
+pane\tmain\t2\t1\t:*\t2\ttitle\t:/w/had\t0\tbash\t:
+pane\tmain\t4\t0\t:-\t1\ttitle\t:/w/x\t1\tclaude\t:claude --resume '/h/.claude/projects/p/b.jsonl'
+pane\tmain\t4\t0\t:-\t2\ttitle\t:/w/x\t0\tclaude\t:claude -p --resume /h/c.jsonl
+pane\tmain\t4\t0\t:-\t3\ttitle\t:/w/x\t0\tclaude\t:command claude
+";
+
+    #[test]
+    fn a_resurrect_save_gives_each_resumed_claude_pane_its_window() {
+        let got = from_resurrect(SAVE, 99);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0].key, "/h/.claude/projects/p/a.jsonl");
+        assert_eq!(
+            (
+                got[0].session.as_str(),
+                got[0].index.as_str(),
+                got[0].name.as_str()
+            ),
+            ("main", "2", "had")
+        );
+        assert!(got[0].named, "automatic-rename off");
+        assert!(got[0].server.is_empty() && got[0].window.is_empty() && got[0].pane.is_empty());
+        assert_eq!(got[0].at, 99);
+        // quotes come off; automatic-rename on means the name is no one's choice
+        assert_eq!(got[1].key, "/h/.claude/projects/p/b.jsonl");
+        assert!(!got[1].named);
+        // a headless claude and one resuming nothing are not places
+    }
+
+    #[test]
+    fn a_save_never_overrides_a_place_recorded_live() {
+        let _g = crate::env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let had = std::env::var_os("XDG_STATE_HOME");
+        let root = std::env::temp_dir().join(format!("taimux-backfill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::env::set_var("XDG_STATE_HOME", root.join("state"));
+        let saves = root.join("resurrect");
+        std::fs::create_dir_all(&saves).unwrap();
+        std::fs::write(saves.join("tmux_resurrect_20261201T100000.txt"), SAVE).unwrap();
+        std::fs::write(saves.join("last"), SAVE).unwrap();
+
+        // b was seen live, long ago; a never was
+        let live = Place {
+            key: "/h/.claude/projects/p/b.jsonl".into(),
+            at: 1,
+            ..place()
+        };
+        assert!(write(&live));
+        assert_eq!(backfill(&saves), (1, 1), "one save read, only a written");
+        assert_eq!(of("claude", "/h/.claude/projects/p/b.jsonl"), Some(live));
+        let a = of("claude", "/h/.claude/projects/p/a.jsonl").expect("seeded");
+        assert_eq!((a.session.as_str(), a.name.as_str()), ("main", "had"));
+        // a second run has nothing newer to say
+        assert_eq!(backfill(&saves), (1, 0));
+
+        match had {
+            Some(v) => std::env::set_var("XDG_STATE_HOME", v),
+            None => std::env::remove_var("XDG_STATE_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

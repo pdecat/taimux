@@ -647,6 +647,19 @@ OUT="$(FAKEWINDOWS='@7\t200.9\tmain\t2\t1\tclaude' sw "dead:claude:$A")"
 hasnt "an automatic name finds no window"     "$OUT" "split-window"
 has "…and is not reused: the project's is"    "$OUT" "-n muxhop-w-one -t =main:"
 rm -rf "$PLACES"
+# A conversation that ended before anything recorded it is found in
+# tmux-resurrect's saves, which `taimux resurrect` fills with each claude pane's
+# `--resume <transcript>`: its session, its window index and that window's name.
+RSV="$TMP/resurrect"; mkdir -p "$RSV"
+printf 'window\tmain\t2\t:had\t1\t:*\tlayout\toff\npane\tmain\t2\t1\t:*\t1\tt\t:/tmp/muxhop-w-one\t1\tclaude\t:command claude --resume %s\n' \
+  "$A" > "$RSV/tmux_resurrect_20261201T100000.txt"
+OUT="$(PATH="$FAKETMUX:$PATH" TMUXLOG="$TMUXLOG" "$XBIN" places backfill "$RSV" 2>&1)"
+has "a resurrect save seeds the place of a conversation nothing recorded" "$OUT" "1 conversation places seeded from 1 saves"
+has "…and the list says where it came from" \
+    "$(PATH="$FAKETMUX:$PATH" TMUXLOG="$TMUXLOG" "$XBIN" places)" "main:2"$'\t'"had"$'\t'"resurrect save"
+OUT="$(FAKEWINDOWS='@3\t200.9\tmain\t2\t0\thad' sw "dead:claude:$A")"
+has "…which Enter then goes back to, by session and name" "$OUT" "split-window -v -t %42"
+rm -rf "$PLACES" "$RSV"
 # It refuses rather than falling back to $HOME: a session resumed in the wrong
 # directory writes its history into a different project, silently.
 sed -i "s|\t/tmp/muxhop-w-one\t|\t/nowhere/at/all\t|" "$SF"

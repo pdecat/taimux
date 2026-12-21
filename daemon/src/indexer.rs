@@ -630,6 +630,9 @@ pub fn pass(rows: &str, search: bool, sessions: bool) {
         prune();
         // On its own rule and its own daily clock: see `place::prune`.
         taimux_core::place::prune();
+        // Once per host: the places of conversations that ended before this
+        // version recorded any, out of tmux-resurrect's saves.
+        taimux_core::place::backfill_once();
     }
 }
 
