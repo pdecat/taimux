@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.35.1](https://github.com/pdecat/taimux/compare/v0.35.0...v0.35.1) (2026-12-21)
+
+
+### Bug fixes
+
+* a conversation resumed by path from another directory has a transcript ([64161b1](https://github.com/pdecat/taimux/commit/64161b19182c1f53e80014df6b2f95b99d521fed))
+
 ## [0.35.0](https://github.com/pdecat/taimux/compare/v0.34.0...v0.35.0) (2026-12-21)
 
 
