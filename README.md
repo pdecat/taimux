@@ -106,11 +106,14 @@ The column before the summary answers it, in three states:
 
 | | |
 |---|---|
-| `✳` | **waiting for an answer**, the one worth looking for (and the only one in colour) |
+| `✳` | **waiting for an answer**, the one worth looking for (and the only state in colour) |
 | `◐` | working: a turn is in flight |
 | blank | idle at the prompt, background work included: a turn that left a shell running is over, so its row stays blank, but the working list and Tab's [background stop](#sessions-running-background-work) both hold it |
 
 The column is two wide whichever it is, so every summary starts in the same place.
+A restart borrows it too: `↻` while one is [in flight](#usage), and a red `✗`
+for half an hour after one **fell short**, which gives way only to `✳` (see
+[why a restart failed](#usage)).
 
 That marker is taimux's own reading rather than anything the agent publishes,
 because the pane title cannot carry it. Claude shows the same `✳` there whether
@@ -804,6 +807,18 @@ auto-refresh, which is the real progress indicator. What happened is logged to
 `$XDG_RUNTIME_DIR/taimux/restart.log`, since a detached job has nowhere to
 print. Both keys are absent unless the picker was launched by the script, since
 it is the script that carries them out.
+
+**Why a restart failed** is on the row, not only in that log. A run that cannot
+bring a pane back (`did not exit, left alone`, a refused respawn, a session that
+exited and never came back), or whose own plan leaves it alone by the time it
+runs, writes the exact line it printed for that pane under
+`$XDG_RUNTIME_DIR/taimux/restart-failed/`. Every list then marks the row `✗` in
+red, the preview header carries `✗ restart fell short 2m ago: ` and those words,
+pinned so a long screen cannot scroll them away, and `taimux state <pane>` prints
+them too. The next attempt on the pane clears it, and it lapses after half an
+hour. `✳` still outranks it, since a session asking for you must never be hidden
+that long. Like `↻`, it is this host's alone, and so is every run that writes it,
+`taimux restart -y` from a shell included. A dry run writes nothing.
 
 A restarting row **holds its place**. Between the old session exiting and the new
 one starting, the pane runs a shell for about a second, and a scan in that gap

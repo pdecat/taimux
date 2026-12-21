@@ -258,6 +258,14 @@ fn handoff_main(a: &[String]) -> i32 {
 /// The confirmation is only offered where there is a terminal to ask on: from
 /// cron, a hook or a pipeline nobody is there to answer and blocking would hang
 /// the caller, so those stay a dry run.
+/// What a restart run prints for a pane it could not bring back, printed as
+/// ever and recorded for the pane's row, where the picker shows it: see
+/// `restarting::fell_short`.
+fn fell_short(pane: &str, line: &str) {
+    println!("{}", line);
+    taimux_core::restarting::fell_short(pane, line);
+}
+
 fn restart_main(o: &taimux_cli::restart::Opts, go: bool, ask: bool) -> i32 {
     let vdir = taimux_cli::restart::versions_dir();
     let launcher = taimux_cli::restart::launcher();
@@ -302,6 +310,18 @@ fn restart_main(o: &taimux_cli::restart::Opts, go: bool, ask: bool) -> i32 {
         &agents,
     );
     print!("{}", taimux_cli::restart::render(&plan));
+    // A run that leaves a pane alone says why on its row too, not only here: a
+    // run fired from the picker is detached, so this output goes to a log
+    // nobody is reading when the reason matters. A dry run records nothing.
+    if go {
+        for (pane, why) in plan
+            .skipped
+            .iter()
+            .filter_map(|l| taimux_cli::restart::skipped_pane(l))
+        {
+            taimux_core::restarting::fell_short(pane, &format!("left alone: {}", why));
+        }
+    }
     if plan.go.is_empty() && plan.go_bg.is_empty() {
         return 0;
     }
@@ -359,13 +379,19 @@ fn restart_main(o: &taimux_cli::restart::Opts, go: bool, ask: bool) -> i32 {
         // shows the pane at the row it has now rather than dropping it while it
         // runs a shell. See `restarting`.
         let _held = taimux_core::restarting::Held::begin(&g.pane);
+        // Why the background session this pane shows was not respawned, for a
+        // second pane on the same session to say too.
+        let mut refusal = String::from("its background session's respawn was refused");
         let outcome = match &g.respawn {
             None => taimux_cli::restart::restart_pane(g),
             Some(job) => {
                 if unkept.contains(job) {
-                    println!(
-                        "a pane on background session {} has no shell under its client and could not be kept open, left alone",
-                        job
+                    fell_short(
+                        &g.pane,
+                        &format!(
+                            "a pane on background session {} has no shell under its client and could not be kept open, left alone",
+                            job
+                        ),
                     );
                     bad += 1;
                     continue;
@@ -377,14 +403,14 @@ fn restart_main(o: &taimux_cli::restart::Opts, go: bool, ask: bool) -> i32 {
                     None => {
                         let r = taimux_cli::restart::respawn(&plan.launcher, job);
                         if let Err(why) = &r {
-                            print!("claude respawn {} refused: {}, ", job, why);
+                            refusal = format!("claude respawn {} refused: {}", job, why);
                         }
                         respawned.insert(job.clone(), r.is_ok());
                         r.is_ok()
                     }
                 };
                 if !done {
-                    println!("left alone");
+                    fell_short(&g.pane, &format!("{}, left alone", refusal));
                     bad += 1;
                     continue;
                 }
@@ -392,7 +418,7 @@ fn restart_main(o: &taimux_cli::restart::Opts, go: bool, ask: bool) -> i32 {
             }
         };
         if let Some((line, gone)) = taimux_cli::restart::fell_short(g, &outcome) {
-            println!("{}", line);
+            fell_short(&g.pane, &line);
             if gone {
                 lost += 1;
             } else {
@@ -454,16 +480,22 @@ fn restart_main(o: &taimux_cli::restart::Opts, go: bool, ask: bool) -> i32 {
                         ok += 1;
                     }
                     (Some(w), Some(v)) => {
-                        println!(
-                            "respawned on {} (worker pid {}), still not {}: the background service has not taken the update yet",
-                            v, w, plan.newver
+                        fell_short(
+                            &g.pane,
+                            &format!(
+                                "respawned on {} (worker pid {}), still not {}: the background service has not taken the update yet",
+                                v, w, plan.newver
+                            ),
                         );
                         bad += 1;
                     }
                     _ => {
-                        println!(
-                            "attached (pid {}), but its worker could not be found, check the pane",
-                            pid
+                        fell_short(
+                            &g.pane,
+                            &format!(
+                                "attached (pid {}), but its worker could not be found, check the pane",
+                                pid
+                            ),
                         );
                         bad += 1;
                     }
@@ -479,7 +511,7 @@ fn restart_main(o: &taimux_cli::restart::Opts, go: bool, ask: bool) -> i32 {
                 ok += 1;
             }
             None => {
-                println!("exited but did not come back, check the pane");
+                fell_short(&g.pane, "exited but did not come back, check the pane");
                 bad += 1;
             }
         }
@@ -714,6 +746,7 @@ fn pick() -> i32 {
             picker_rows(&local)
         }),
         restarting: std::sync::Arc::new(|| taimux_core::restarting::held().into_keys().collect()),
+        failed: std::sync::Arc::new(taimux_core::restarting::failures),
         ended: taimux_cli::tui::ended_source(),
         detached: taimux_cli::tui::detached_source(),
         cur: cur.clone(),
@@ -983,6 +1016,14 @@ fn state_report(id: &str) -> i32 {
         }
     };
     println!("pane        {}, {} pid {}", id, agent, pid);
+    // What the row's ✗ is about, in the run's own words.
+    if let Some((why, since)) = taimux_core::restarting::failures().get(id) {
+        println!(
+            "restart     fell short {}: {}",
+            ago(now - since.as_millis() as i64),
+            why
+        );
+    }
     let screen = taimux_core::tmux::capture(id).unwrap_or_default();
     // First, since it is the answer wherever there is one: `state::reading`.
     let own = taimux_core::status::of(pid, &|| screen.clone());
@@ -1276,6 +1317,7 @@ fn main() {
                 restarting: std::sync::Arc::new(|| {
                     taimux_core::restarting::held().into_keys().collect()
                 }),
+                failed: std::sync::Arc::new(taimux_core::restarting::failures),
                 ended: taimux_cli::tui::ended_source(),
                 detached: taimux_cli::tui::detached_source(),
                 cur: std::env::args().nth(2).unwrap_or_default(),
@@ -1811,6 +1853,7 @@ fn main() {
                 // what the golden file is diffed against: a marker that only a
                 // live picker can produce has no business changing that baseline.
                 restarting: Default::default(),
+                failed: Default::default(),
             };
             for row in taimux_cli::rows::build(&buf, &input) {
                 println!("{}", row.to_ansi());

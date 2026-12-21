@@ -234,6 +234,9 @@ pub type DetachedRows = Arc<dyn Fn(&str) -> String + Send + Sync>;
 /// `fetch` is a closure rather than a string so ctrl-r and the refresh timer can
 /// ask again. `ended` is separate because the ended list is not the pane list
 /// filtered: it comes off the sessions cache and nothing in it has a pane at all.
+/// Pane id to why its last restart fell short and how long ago.
+pub type Failures = HashMap<String, (String, Duration)>;
+
 pub struct Source {
     /// Shared and thread-safe because a refresh runs OFF the input loop: see
     /// `start_refresh`. It was a plain closure until a sweep froze the picker
@@ -245,6 +248,11 @@ pub struct Source {
     /// what they were (see `restarting` in core), so this only says WHICH rows
     /// are held, which nothing in a row can.
     pub restarting: Arc<dyn Fn() -> HashSet<String> + Send + Sync>,
+    /// The panes whose last restart fell short, with the run's own words for
+    /// why and how long ago (`restarting::failures` in core), asked beside
+    /// `restarting`. A restart fired from here runs detached, so this is the
+    /// only way its failure reaches the screen.
+    pub failed: Arc<dyn Fn() -> Failures + Send + Sync>,
     /// The ended list stays synchronous: it is a read of one cache file, with no
     /// fork in it, and it is what Tab's last stop shows the instant you land on
     /// it. Nothing here has ever been slow, and making it async would mean
@@ -732,6 +740,18 @@ fn header(
     h
 }
 
+/// The preview's line for a pane whose last restart fell short: how long ago,
+/// and why, word for word as the run said it.
+fn failure_line(why: &str, ago: Duration) -> String {
+    let secs = ago.as_secs() as i64;
+    let when = if secs < 60 {
+        format!("{}s ago", secs)
+    } else {
+        format!("{} ago", index::age(0, secs))
+    };
+    format!("✗ restart fell short {}: {}", when, why)
+}
+
 /// The bottom-right stamp: which taimux drew this list.
 ///
 /// Worth a permanent corner of the chrome because the answer is not obvious from
@@ -1055,6 +1075,9 @@ struct App {
     /// an F8 sweep blinked out every row it touched. The restart now writes the
     /// row down itself and the scan lists it from there, for every list.
     restarting: HashSet<String>,
+    /// Panes whose last restart fell short, as of the last refresh: the row
+    /// is marked ✗ and the preview says why.
+    failed: Failures,
     /// How many live sessions the query matches, while the past list is on
     /// screen and matches none: what its empty note points at. Counted when the
     /// query is applied rather than when the note is drawn, since a draw runs on
@@ -1167,6 +1190,19 @@ impl App {
             Span::raw("   "),
             Span::styled(cwd, Style::default().add_modifier(Modifier::DIM)),
         ]));
+        // Why its last restart fell short, in the run's own words, pinned in
+        // the header rather than the body so a long screen cannot scroll it
+        // away. The row's ✗ says only that there is something to read here.
+        if let Some(line) = self
+            .failed
+            .get(&id)
+            .map(|(why, ago)| failure_line(why, *ago))
+        {
+            out.push(Line::from(Span::styled(
+                line,
+                Style::default().fg(Color::Red),
+            )));
+        }
         out.push(Line::from(Span::styled(
             "─".repeat(44),
             Style::default().fg(Color::DarkGray),
@@ -1317,6 +1353,7 @@ struct Refresh {
     /// thread, when that stop is on screen.
     detached: Option<String>,
     restarting: HashSet<String>,
+    failed: Failures,
     took: Duration,
     /// Empty unless something forked; see `stat`.
     spent: String,
@@ -1480,6 +1517,7 @@ impl App {
             self.past = self.src.ended.as_ref().map(|f| f()).unwrap_or_default();
         } else {
             self.restarting = (self.src.restarting)();
+            self.failed = (self.src.failed)();
             self.tsv = (self.src.fetch)();
             self.fetch_detached();
         }
@@ -1514,6 +1552,7 @@ impl App {
         }
         let f = self.src.fetch.clone();
         let held = self.src.restarting.clone();
+        let failed = self.src.failed.clone();
         let watch = self.src.popup;
         let det = self
             .src
@@ -1528,12 +1567,14 @@ impl App {
             // leaves the session's new row marked for one refresh; the other
             // way round, a row the scan held could come back unmarked.
             let restarting = held();
+            let failed = failed();
             let tsv = f();
             let detached = det.map(|d| d(&tsv));
             let _ = tx.send(Refresh {
                 tsv,
                 detached,
                 restarting,
+                failed,
                 took: at.elapsed(),
                 spent: taimux_core::stat::report(),
                 client: watch.then(own_client).flatten(),
@@ -1567,6 +1608,7 @@ impl App {
                     self.detached = d;
                 }
                 self.restarting = r.restarting;
+                self.failed = r.failed;
                 self.pending = None;
                 true
             }
@@ -1790,6 +1832,7 @@ impl App {
                 // prompted since has nothing there.
                 ptitles: index::pane_titles(),
                 restarting: self.restarting.clone(),
+                failed: self.failed.keys().cloned().collect(),
             },
         )
     }
@@ -2045,6 +2088,7 @@ pub fn run(src: Source) -> std::io::Result<Outcome> {
         apending: None,
         client: None,
         restarting: HashSet::new(),
+        failed: HashMap::new(),
         live_hits: 0,
         far_hits: 0,
         src,
@@ -2607,6 +2651,7 @@ mod tests {
         Source {
             fetch: Arc::new(move || t.clone()),
             restarting: Arc::new(HashSet::new),
+            failed: Arc::new(HashMap::new),
             ended: None,
             detached: None,
             cur: String::new(),
@@ -2649,6 +2694,7 @@ mod tests {
             apending: None,
             client: None,
             restarting: HashSet::new(),
+            failed: HashMap::new(),
             live_hits: 0,
             far_hits: 0,
         };
@@ -2682,6 +2728,83 @@ mod tests {
         // …and it does not borrow the waiting star, which means something else
         assert!(!text("%2").contains('✳'), "must not read as asking");
         assert!(!text("%1").contains('↻'), "only the row being restarted");
+    }
+
+    /// A restart that fell short marks its row ✗ and pins the run's own words
+    /// for why in the preview header, where a long screen cannot scroll them
+    /// away. A restart in flight on the same pane outranks it, and so does a
+    /// session asking for you.
+    #[test]
+    fn a_restart_that_fell_short_says_why() {
+        let mut a = app(THREE);
+        a.src.failed = Arc::new(|| {
+            HashMap::from([(
+                "%1".to_string(),
+                (
+                    "did not exit, left alone".to_string(),
+                    Duration::from_secs(150),
+                ),
+            )])
+        });
+        a.fetch();
+        a.rebuild();
+        let text = |a: &App, id: &str| a.all.iter().find(|r| r.pane_id == id).unwrap().to_ansi();
+        assert!(text(&a, "%1").contains('✗'), "{:?}", text(&a, "%1"));
+        assert!(!text(&a, "%2").contains('✗'), "only the row that failed");
+
+        // over working, which wants nothing from you, and under the star of a
+        // session asking for you, which must never be hidden
+        a.src.failed = Arc::new(|| {
+            ["%1", "%2", "%3"]
+                .into_iter()
+                .map(|p| (p.to_string(), ("x".to_string(), Duration::ZERO)))
+                .collect()
+        });
+        a.fetch();
+        a.rebuild();
+        assert!(text(&a, "%2").contains('✗') && !text(&a, "%2").contains('◐'));
+        assert!(text(&a, "%3").contains('✳') && !text(&a, "%3").contains('✗'));
+        a.src.failed = Arc::new(|| {
+            HashMap::from([(
+                "%1".to_string(),
+                (
+                    "did not exit, left alone".to_string(),
+                    Duration::from_secs(150),
+                ),
+            )])
+        });
+        a.fetch();
+        a.rebuild();
+
+        a.focus("%1");
+        let (head, _, _) = a.preview();
+        let head: Vec<String> = head
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(
+            head.iter()
+                .any(|l| l == "✗ restart fell short 2m ago: did not exit, left alone"),
+            "{head:?}"
+        );
+
+        a.src.restarting = Arc::new(|| HashSet::from(["%1".to_string()]));
+        a.fetch();
+        a.rebuild();
+        assert!(text(&a, "%1").contains('↻'));
+        assert!(!text(&a, "%1").contains('✗'), "a new attempt is newer news");
+    }
+
+    #[test]
+    fn a_failure_is_dated_the_way_a_session_is() {
+        assert_eq!(
+            failure_line("x", Duration::from_secs(12)),
+            "✗ restart fell short 12s ago: x"
+        );
+        assert_eq!(
+            failure_line("x", Duration::from_secs(3 * 60 + 5)),
+            "✗ restart fell short 3m ago: x"
+        );
     }
 
     /// The mark comes and goes with the scan it was read beside, on the worker

@@ -873,6 +873,17 @@ fn plan_bg(b: &BgSession, o: &Opts, e: &dyn Env) -> Result<state::State, String>
     Ok(st)
 }
 
+/// The pane a skipped line is about and the reason it gives, for a line that is
+/// about a pane: `%3 w:1.1  2.1.100, unresolved: no candidate`, or `%9  no agent
+/// runs in it` for a pane the plan never found. None for anything else, a
+/// process with no pane or a background session no pane shows.
+pub fn skipped_pane(line: &str) -> Option<(&str, &str)> {
+    let (who, why) = line.split_once("  ")?;
+    let pane = who.split(' ').next()?;
+    (pane.len() > 1 && pane.starts_with('%') && pane[1..].bytes().all(|b| b.is_ascii_digit()))
+        .then(|| (pane, why.trim()))
+}
+
 /// The plan, as the reader sees it. Byte-for-byte what bash printed, because the
 /// only way to know a port of this is right is to compare it.
 pub fn render(p: &Plan) -> String {
@@ -2660,6 +2671,29 @@ mod plan_tests {
     /// A pane `--pane` names is never passed over in silence: already current,
     /// it is skipped with that as its reason, where a whole plan says nothing
     /// about a current pane. The pane it does not name is not considered at all.
+    /// A run records each pane it leaves alone with the reason the plan gave,
+    /// so the line has to come apart into the two.
+    #[test]
+    fn a_skipped_line_names_its_pane_and_its_reason() {
+        assert_eq!(
+            skipped_pane("%3 w:1.1  2.1.100, unresolved: no candidate"),
+            Some(("%3", "2.1.100, unresolved: no candidate"))
+        );
+        assert_eq!(
+            skipped_pane("%9  no agent runs in it, or there is no such pane: nothing to restart"),
+            Some((
+                "%9",
+                "no agent runs in it, or there is no such pane: nothing to restart"
+            ))
+        );
+        assert_eq!(
+            skipped_pane("pid 42  2.1.100, not a tmux pane: claude -p"),
+            None
+        );
+        assert_eq!(skipped_pane("f3836aef background  2.1.100, waiting"), None);
+        assert_eq!(skipped_pane("--pane was given no pane id"), None);
+    }
+
     #[test]
     fn only_panes_narrows_the_plan_without_changing_the_verdicts() {
         let mut o = opts();

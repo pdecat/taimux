@@ -19,6 +19,13 @@
 //! pane is running meanwhile. It keeps the version and the state it had, which
 //! is what keeps it in whichever list it was being watched in until the session
 //! is back.
+//!
+//! A restart that **falls short** says so the same way, under `restart-failed/`:
+//! the pane, and the exact line the run gave for it, which is otherwise only in
+//! `restart.log`. A restart fired from the picker runs detached, so its failure
+//! lands after the picker has its screen back, and a row that simply came back
+//! on its old version said nothing of why. The next attempt on the pane clears
+//! it, and it lapses after `FAILED_FOR`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -32,8 +39,17 @@ use std::time::{Duration, SystemTime};
 /// would otherwise list that pane as it was for ever.
 pub const HOLD: Duration = Duration::from_secs(40);
 
+/// How long a restart's failure stays on its row: long enough to be seen by
+/// whoever pressed the key and looks back, short enough that a pane put right
+/// by hand stops saying it failed.
+pub const FAILED_FOR: Duration = Duration::from_secs(30 * 60);
+
 fn dir() -> PathBuf {
     crate::paths::runtime_dir().join("restarting")
+}
+
+fn failed_dir() -> PathBuf {
+    crate::paths::runtime_dir().join("restart-failed")
 }
 
 /// A pane id, and nothing that could name a path.
@@ -52,6 +68,9 @@ impl Held {
     /// session goes away. A pane whose row cannot be read is still marked, so
     /// the picker can say a restart is in flight, but it is listed as it is.
     pub fn begin(pane: &str) -> Held {
+        // A new attempt makes the last one's failure history: this one either
+        // brings the session back or says why it did not.
+        let _ = std::fs::remove_file(failed_dir().join(pane));
         let row = crate::panes::list_row(pane).unwrap_or_default();
         Held(write(&dir(), pane, &row))
     }
@@ -113,6 +132,41 @@ fn held_in(dir: &Path, now: SystemTime) -> HashMap<String, String> {
                 String::new()
             };
             Some((id, row))
+        })
+        .collect()
+}
+
+/// Record why a restart of `pane` fell short, as the run said it, for every
+/// list to show on the pane's row. Anything that is not a pane id is ignored:
+/// a background session no pane shows, or a process with no pane at all.
+pub fn fell_short(pane: &str, why: &str) {
+    let _ = write(&failed_dir(), pane, why.trim());
+}
+
+/// Every pane whose last restart fell short: why, and how long ago.
+pub fn failures() -> HashMap<String, (String, Duration)> {
+    failures_in(&failed_dir(), SystemTime::now())
+}
+
+fn failures_in(dir: &Path, now: SystemTime) -> HashMap<String, (String, Duration)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return HashMap::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let id = e.file_name().into_string().ok()?;
+            if !is_pane(&id) {
+                return None;
+            }
+            let at = e.metadata().ok()?.modified().ok()?;
+            let ago = now.duration_since(at).unwrap_or_default();
+            if ago >= FAILED_FOR {
+                return None;
+            }
+            let why = std::fs::read_to_string(e.path()).ok()?;
+            let why = why.trim();
+            (!why.is_empty()).then(|| (id, (why.to_string(), ago)))
         })
         .collect()
 }
@@ -185,5 +239,35 @@ mod tests {
     #[test]
     fn nothing_held_is_an_empty_answer_not_an_error() {
         assert!(held_in(&scratch("none"), SystemTime::now()).is_empty());
+    }
+
+    /// The cause reads back word for word, with how long ago it was written,
+    /// and only for a pane id.
+    #[test]
+    fn a_failure_reads_back_as_the_run_said_it() {
+        let d = scratch("failed");
+        write(&d, "%7", "did not exit, left alone").unwrap();
+        assert!(write(&d, "pid 42", "not a tmux pane").is_none());
+        let f = failures_in(&d, SystemTime::now() + Duration::from_secs(90));
+        assert_eq!(f.len(), 1);
+        let (why, ago) = &f["%7"];
+        assert_eq!(why, "did not exit, left alone");
+        assert!(*ago >= Duration::from_secs(90), "{ago:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A pane put right by hand must not say for ever that it failed.
+    #[test]
+    fn a_failure_lapses() {
+        let d = scratch("lapses");
+        write(&d, "%7", "did not exit, left alone").unwrap();
+        let later = SystemTime::now() + FAILED_FOR + Duration::from_secs(1);
+        assert!(failures_in(&d, later).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn no_failure_is_an_empty_answer_not_an_error() {
+        assert!(failures_in(&scratch("nofail"), SystemTime::now()).is_empty());
     }
 }

@@ -46,6 +46,9 @@ pub const MARK_RUN: Paint = Paint("\x1b[2m");
 /// wants nothing from you, it is just not finished, and it should not compete
 /// with the one glyph that means "this row is asking".
 pub const MARK_RESTART: Paint = Paint("\x1b[36m");
+/// A restart that fell short. Red, since it is the one marker that says
+/// something went wrong, and its cause is in the preview.
+pub const MARK_FAILED: Paint = Paint("\x1b[31m");
 pub const PATH: Paint = Paint("\x1b[90m");
 /// The permission mode rides on the agent name as brightness rather than taking
 /// a column: louder is less supervised.
@@ -432,6 +435,10 @@ pub struct Input<'a> {
     /// synthetic "restarting" state would drop the row out of whichever mode it
     /// was being watched in, at the exact moment its owner is watching it.
     pub restarting: HashSet<String>,
+    /// Panes whose last restart fell short (see `restarting::fell_short` in
+    /// core). The marker column again, and nothing else, for the same reason:
+    /// the preview says why.
+    pub failed: HashSet<String>,
 }
 
 pub fn build(lines: &str, input: &Input) -> Vec<Row> {
@@ -629,6 +636,13 @@ pub fn build(lines: &str, input: &Input) -> Vec<Row> {
         // that is the least useful thing the column could say. The glyph goes
         // here rather than into the summary because the summary strips a leading
         // marker (see summary_of), so one put there would be silently eaten.
+        //
+        // A restart that fell short comes next to it, under the waiting star
+        // and over the rest. A failure stays on the row for half an hour, and a
+        // session asking for you is the one thing that must never be hidden
+        // for that long. Working wants nothing from you, so it gives way, and a
+        // restart in flight has already cleared the failure it supersedes.
+        let failed = input.failed.contains(&it.id);
         if input.restarting.contains(&it.id) {
             cells.push(cell("↻", MARK_RESTART));
             cells.push(cell(" ", PLAIN));
@@ -636,6 +650,10 @@ pub fn build(lines: &str, input: &Input) -> Vec<Row> {
             match it.state.as_str() {
                 "input" => {
                     cells.push(cell("✳", MARK_INPUT));
+                    cells.push(cell(" ", PLAIN));
+                }
+                _ if failed => {
+                    cells.push(cell("✗", MARK_FAILED));
                     cells.push(cell(" ", PLAIN));
                 }
                 "run" => {
