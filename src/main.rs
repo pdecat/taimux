@@ -774,8 +774,9 @@ fn restored_state() -> taimux_cli::tui::State {
         // A reopen always says, so a ctrl-s from before the resize holds.
         by_date: taimux_core::env::var("TAIMUX_STATE_BY_DATE")
             .map_or_else(taimux_cli::tui::by_date_default, |v| v == "1"),
-        // Absent means an ordinary open, every host's sessions on it unless
-        // TAIMUX_LOCAL=1. A reopen always says, so a ctrl-f holds as ctrl-s does.
+        // Absent means an ordinary open, only this machine's sessions on it
+        // unless TAIMUX_LOCAL=0. A reopen always says, so a ctrl-f holds as
+        // ctrl-s does.
         local: taimux_core::env::var("TAIMUX_STATE_LOCAL")
             .map_or_else(taimux_cli::tui::local_default, |v| v == "1"),
         // Absent means an ordinary open, where the preview is on.

@@ -1766,8 +1766,24 @@ OFEED
      HOME=$OT/home XDG_RUNTIME_DIR=$OT/run $KBIN tui >$OT/chosen 2>$OT/err" 2>/dev/null
 
   oexpect "the picker opens on the whole list"      "agent sessions"
-  # Every session, and not the shell the same scan brought back with them.
+  # Of this machine's sessions only, which is how a picker opens unless
+  # TAIMUX_LOCAL=0: the one on another host waits behind ctrl-f.
+  oexpect "…with only this machine on it"           "local"
   sleep 0.3
+  eq "…of sessions, the pane with none in it and the other host's left out" \
+     "row-01 row-02 row-03 row-04" "$(orows)"
+  # ctrl-f puts the other host's row on, and every list below holds it.
+  otmux send-keys C-f 2>/dev/null
+  n=0
+  while [ "$n" -lt 60 ]; do
+    case "$(olabel)" in *local*) n=$((n+1)); sleep 0.05 ;; *) break ;; esac
+  done
+  case "$(olabel)" in
+    *local*) no "ctrl-f puts every host on it" "still [$(olabel)]" ;;
+    *) ok "ctrl-f puts every host on it" ;;
+  esac
+  sleep 0.3
+  # Every session, and not the shell the same scan brought back with them.
   eq "…of sessions, the pane with none in it left out" \
      "row-01 row-02 row-03 row-04 row-05" "$(orows)"
   otab; oexpect "tab: the sessions waiting"         "waiting for an answer"

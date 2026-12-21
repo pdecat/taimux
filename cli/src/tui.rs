@@ -547,11 +547,12 @@ pub fn by_date_default() -> bool {
 }
 
 /// Whether a picker opens with only this machine's sessions on it, which it
-/// does with `TAIMUX_LOCAL=1`. Off otherwise, the other way round from
-/// `TAIMUX_BY_DATE`: what another host is doing is what federation is there to
-/// show. Only where it STARTS, as with by date: ctrl-f is bound either way.
+/// does unless `TAIMUX_LOCAL=0`. Patrick's call: another host's sessions are a
+/// key away rather than on every list. Only where it STARTS, as with by date:
+/// ctrl-f is bound either way, and the other hosts are still fetched behind the
+/// filter, so the first press shows them at once.
 pub fn local_default() -> bool {
-    env::is("TAIMUX_LOCAL", "1")
+    env::on("TAIMUX_LOCAL")
 }
 
 /// The background sessions no pane shows, or nothing where that list cannot
@@ -3047,8 +3048,8 @@ mod tests {
         assert!(d.search_past);
         // …and every list is newest first from the start
         assert!(d.by_date);
-        // …with every host's sessions on them
-        assert!(!d.local);
+        // …with only this machine's sessions on them
+        assert!(d.local);
         assert_eq!(Mode::from_key(d.mode), Mode::All);
         assert!(d.query.is_empty() && d.on.is_empty());
     }
@@ -3069,21 +3070,23 @@ mod tests {
         assert!(on, "anything else is the default");
     }
 
-    /// `TAIMUX_LOCAL=1` opens with local only on, and only `1` does: the "off
-    /// unless it says 1" shape, since every host is what a picker shows.
+    /// `TAIMUX_LOCAL=0` opens with every host's sessions on, and only `0` does:
+    /// the same "on unless it says 0" shape as `TAIMUX_BY_DATE`.
     #[test]
-    fn taimux_local_1_opens_with_only_this_machine() {
+    fn taimux_local_0_opens_with_every_host() {
         let _env = taimux_core::env::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("TAIMUX_LOCAL", "0");
+        let off = State::default().local;
         std::env::set_var("TAIMUX_LOCAL", "1");
         let on = State::default().local;
-        std::env::set_var("TAIMUX_LOCAL", "yes");
+        std::env::set_var("TAIMUX_LOCAL", "no");
         let other = State::default().local;
         std::env::remove_var("TAIMUX_LOCAL");
         let unset = State::default().local;
-        assert!(on, "1 opens local only");
-        assert!(!other && !unset, "anything else shows every host");
+        assert!(!off, "0 opens with every host");
+        assert!(on && other && unset, "anything else is local only");
     }
 
     /// tmux shrinks a popup to fit a client that got smaller and grows it back
