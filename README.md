@@ -702,7 +702,7 @@ Inside the picker:
 | `Shift-Tab`    | …the same ring, backwards       |
 | `F5` / `Ctrl-r` | refresh the list now           |
 | `F2` / `Ctrl-/` | toggle the preview             |
-| `F7` / `Ctrl-x` | restart the highlighted claude session onto the installed version |
+| `F7` / `Ctrl-x` | restart the highlighted claude session, onto the installed version, even one already on it |
 | `F6` / `Ctrl-o` | [carry this conversation into a different agent](#carrying-a-conversation-into-another-agent) |
 | `F8`           | restart every [outdated](#sessions-running-outdated-code) claude session, after showing the plan and asking, [background sessions no pane shows](#restarting-a-background-session) included. `F8` again on that plan: every session, the up-to-date ones too (see below) |
 | `Ctrl-w`       | delete the last word of the query (`Alt-Backspace` too) |
@@ -728,15 +728,19 @@ running code a self-update has already replaced. `Tab` gathers those rows into a
 [list of their own](#sessions-running-outdated-code), so they can be dealt with
 without hunting for the yellow. They inherit every refusal the
 command makes on its own, so a pane that is working, holding a permission dialog,
-already current, running another agent or none at all, or whose conversation
-cannot be identified is left alone. A mistyped chord is a no-op, not a lost turn. A pane
+running another agent or none at all, or whose conversation cannot be identified
+is left alone, and so, for a plain `F8`, is one already current. A mistyped chord
+is a no-op, not a lost turn. A pane
 showing a [background session](#in-claude-codes-own-words) is restarted too, by
 [respawning its worker](#restarting-a-background-session) rather than by retyping
 the pane.
 
-`Ctrl-x` restarts the highlighted row straight away when it can. When it **can't**,
-it says why and offers to force it, because a silently declined keypress is
-indistinguishable from a key that does nothing. Forcing is `--include-busy`: it
+`Ctrl-x` restarts the highlighted row straight away when it can, **whatever its
+version**: it plans with `--include-current`, since picking a session by hand is
+reason enough, usually a changed environment or setting that only a new process
+reads. When it **can't**, it says why and offers to force it, because a silently
+declined keypress is indistinguishable from a key that does nothing. Forcing is
+`--include-busy`: it
 accepts losing an in-flight turn, and it still cannot skip the dialog check, so a
 pane holding a permission prompt is refused either way and nothing is ever
 answered on your behalf. Where forcing would not help at all (an unresolved

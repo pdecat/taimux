@@ -354,17 +354,21 @@ pub fn restart_one(exe: &str, pane: &str) {
         return;
     }
 
-    let plan = plan_of(exe, &["-n", "--pane", pane]);
+    // `--include-current`: a session picked by hand is restarted because it was
+    // picked, whatever its version. Being behind is F8's reason for a restart,
+    // not this key's, which is mostly pressed for a changed environment or
+    // setting that only a new process reads, and refusing a current session
+    // made the key look broken.
+    let plan = plan_of(exe, &["-n", "--pane", pane, "--include-current"]);
     if plan.contains("\nto restart (") || plan.starts_with("to restart (") {
-        restart_detached(exe, pane, &[]);
+        restart_detached(exe, pane, &["--include-current"]);
         return;
     }
 
     clear(&mut out);
     println!("\x1b[1mtaimux: {} will not restart cleanly\x1b[0m\n", pane);
     let Some(why) = why_for(&plan, pane) else {
-        println!("  Nothing to do: it is already on the installed version, or it is");
-        println!("  not a claude pane.\n");
+        println!("  Nothing to do: it is not a claude pane.\n");
         any_key();
         return;
     };
@@ -373,7 +377,10 @@ pub fn restart_one(exe: &str, pane: &str) {
     // Never offer a force that would be refused anyway: an unresolved
     // conversation, this very pane, and a transcript already claimed by another
     // pane are all untouched by --include-busy.
-    let forced = plan_of(exe, &["-n", "--pane", pane, "--include-busy"]);
+    let forced = plan_of(
+        exe,
+        &["-n", "--pane", pane, "--include-current", "--include-busy"],
+    );
     if !(forced.contains("\nto restart (") || forced.starts_with("to restart (")) {
         println!(
             "\n  Forcing would not help:\n  {}",
@@ -403,9 +410,9 @@ pub fn restart_one(exe: &str, pane: &str) {
     };
     println!();
     if go {
-        restart_detached(exe, pane, &["--include-busy"]);
+        restart_detached(exe, pane, &["--include-current", "--include-busy"]);
         println!(
-            "\n  Forced, detached. Watch the version, or read\n  {}",
+            "\n  Forced, detached. Watch for the ↻ on its row, or read\n  {}",
             taimux_core::paths::runtime_dir()
                 .join("restart.log")
                 .display()
