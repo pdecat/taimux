@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.36.0](https://github.com/pdecat/taimux/compare/v0.35.1...v0.36.0) (2026-12-21)
+
+
+### Features
+
+* a restart that fell short says why on its row ([41ca28b](https://github.com/pdecat/taimux/commit/41ca28bcaee69b09ec3b959e1ea1bfe2bc4248ce))
+
+
+### Bug fixes
+
+* a host's search index drops the panes it no longer has ([b829736](https://github.com/pdecat/taimux/commit/b8297368187050c6b302359899403e2d6495e83d))
+* a session a restart leaves alone is named with its exact cause ([1b7530c](https://github.com/pdecat/taimux/commit/1b7530c7842c8f150d38460a7eb720bc18452ec8))
+* F7 restarts the highlighted session even when it is already current ([1d78952](https://github.com/pdecat/taimux/commit/1d78952e6b5530deeeb281f1adce520d5a66a090))
+
 ## [0.35.1](https://github.com/pdecat/taimux/compare/v0.35.0...v0.35.1) (2026-12-21)
 
 
