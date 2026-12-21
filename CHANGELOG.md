@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.35.0](https://github.com/pdecat/taimux/compare/v0.34.0...v0.35.0) (2026-12-21)
+
+
+### Features
+
+* the picker opens with only this machine's sessions ([c139477](https://github.com/pdecat/taimux/commit/c139477f3c845dd231a02240fc577a192c545420))
+
 ## [0.34.0](https://github.com/pdecat/taimux/compare/v0.33.1...v0.34.0) (2026-12-21)
 
 
