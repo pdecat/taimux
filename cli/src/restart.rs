@@ -40,6 +40,7 @@
 
 use std::collections::HashMap;
 
+use taimux_core::proc::command_shell;
 use taimux_core::{conv, state, tmux};
 
 /// Is this transcript quiet enough to interrupt?
@@ -936,26 +937,6 @@ pub fn render(p: &Plan) -> String {
 /// command, `sh -c ...`, which exits as soon as that command does.
 pub fn no_shell_under(claude_pid: i32, pane_pid: i32, pane_argv: &[String]) -> bool {
     pane_pid == claude_pid || command_shell(pane_argv).is_some()
-}
-
-/// The shell's name when this argv is a shell running a command string (`-c`,
-/// alone or in a cluster such as `-lc`), which exits when the command does.
-/// A login or interactive shell (`-bash`, `bash`, `zsh -l`) is not one.
-fn command_shell(argv: &[String]) -> Option<String> {
-    let arg0 = argv.first()?;
-    let base = arg0
-        .rsplit('/')
-        .next()
-        .unwrap_or(arg0)
-        .trim_start_matches('-');
-    if !matches!(base, "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish") {
-        return None;
-    }
-    argv[1..]
-        .iter()
-        .take_while(|a| a.as_str() != "--")
-        .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
-        .then(|| base.to_string())
 }
 
 /// What became of one pane a restart acted on.

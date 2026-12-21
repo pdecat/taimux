@@ -156,6 +156,10 @@ pub fn resume_dead(agent: &str, key: &str, cwd: &str) -> Result<(), String> {
 ///
 /// **A window of its own** is named, because tmux would otherwise name it after
 /// what runs in it, and a session full of windows called `claude` says nothing.
+///
+/// **Its own pane**, idle at a shell, has the line typed into it, and a pane
+/// that will not take the keys falls back to wherever the rest of the rules
+/// would have put it.
 pub fn open_at(spot: &crate::place::Spot, start: &str, line: &str) -> bool {
     use crate::place::Spot;
     match spot {
@@ -192,7 +196,31 @@ pub fn open_at(spot: &crate::place::Spot, start: &str, line: &str) -> bool {
             }
         }
         Spot::Window { session, name } => new_window(session.as_deref(), name, start, line),
+        Spot::Shell { pane, cd, or } => {
+            if type_into(pane, cd.as_deref(), line) {
+                switch_local(pane, env::on("TAIMUX_ZOOM"));
+                true
+            } else {
+                open_at(or, start, line)
+            }
+        }
     }
+}
+
+/// Type `line` into a shell waiting at its prompt, after a `cd` when it has
+/// moved away from the conversation's directory: what a restart does, `C-c`
+/// first to clear anything half-typed on the line, a moment for the prompt to
+/// come back, then the line, literally, so no word of it is read as a key name.
+fn type_into(pane: &str, cd: Option<&str>, line: &str) -> bool {
+    let line = match cd {
+        Some(d) => format!("cd -- {} && {}", shell_quote(d), line),
+        None => line.to_string(),
+    };
+    if !run(&["send-keys", "-t", pane, "C-c"]) {
+        return false;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    run(&["send-keys", "-t", pane, "-l", &line]) && run(&["send-keys", "-t", pane, "Enter"])
 }
 
 /// Open a window running `line` from `start`, named `name`: in `session` when

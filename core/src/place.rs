@@ -326,6 +326,16 @@ pub enum Spot {
         session: Option<String>,
         name: String,
     },
+    /// The pane it ran in is still there, sitting at a shell that stays, with
+    /// nothing running in it: the resume is typed there, the way a restart types
+    /// one. `cd` is the conversation's directory when the shell has moved away
+    /// from it since. `or` is where it goes when the pane cannot be typed into
+    /// after all, which tmux only says once it is tried.
+    Shell {
+        pane: String,
+        cd: Option<String>,
+        or: Box<Spot>,
+    },
 }
 
 /// The name a window gets when nobody chose one for it: the last component of
@@ -398,14 +408,67 @@ pub fn spot(place: Option<&Place>, wins: &[Win], fallback: &str) -> Spot {
     Spot::Window { session, name }
 }
 
-/// Where a conversation goes back to, asked of tmux now.
+/// Where a conversation goes back to, asked of tmux now: the pane it ran in
+/// when that is idle at a shell (see `shell_at`), else what `spot` decides.
 pub fn spot_for(agent: &str, key: &str, cwd: &str) -> Spot {
     let home = std::env::var("HOME").unwrap_or_default();
     let fallback = name_for(cwd, &home, agent);
-    match of(agent, key) {
-        Some(p) => spot(Some(&p), &windows(), &fallback),
-        None => spot(None, &[], &fallback),
+    let Some(p) = of(agent, key) else {
+        return spot(None, &[], &fallback);
+    };
+    let there = spot(Some(&p), &windows(), &fallback);
+    match idle_shell(&p) {
+        Some((pane, path)) => Spot::Shell {
+            pane,
+            cd: (path.trim_end_matches('/') != cwd.trim_end_matches('/')).then(|| cwd.to_string()),
+            or: Box::new(there),
+        },
+        None => there,
     }
+}
+
+/// What a recorded pane is doing now, in one ask. The id comes back so a pane
+/// that has gone is told from one that answered: tmux 3.7 expands a format for
+/// a pane that is not there to nothing, and still succeeds.
+const SHELL_FMT: &str = "#{pane_id}\t#{pid}.#{start_time}\t#{pane_pid}\t#{pane_dead}\t#{pane_in_mode}\t#{pane_current_path}";
+
+/// The pane a conversation ran in, and the directory its shell is in, when the
+/// resume can be typed straight into it.
+fn idle_shell(p: &Place) -> Option<(String, String)> {
+    if !p.pane.starts_with('%') || p.server.is_empty() {
+        return None;
+    }
+    let line = crate::tmux::ask(&["display-message", "-p", "-t", &p.pane, SHELL_FMT])?;
+    let pid: i32 = line.split('\t').nth(2)?.parse().ok()?;
+    let argv = crate::conv::argv_of(pid);
+    let tpgid = crate::proc::tpgid_of(pid)?;
+    shell_at(&line, p, &argv, tpgid)
+}
+
+/// The decision behind `idle_shell`, as a pure function of what was read.
+///
+/// All of it has to hold, because the alternative to a split pane is keys
+/// typed into a terminal somebody else may be using:
+///
+/// - **the same pane on the same tmux server**: a pane id means nothing to any
+///   other, and comes back with the pane's own answer or not at all;
+/// - **alive, and not in copy mode**, which would take the keys as its own;
+/// - **a shell that stays** at the root of the pane, as a login or
+///   interactive one does: a `sh -c` started to run a command, the way taimux
+///   opens one, exits with it, and anything else is not a shell;
+/// - **nothing in the foreground but that shell**: an interactive shell gives
+///   each command its own process group, so the terminal's foreground group is
+///   the shell's own only while it waits at its prompt.
+pub fn shell_at(line: &str, p: &Place, argv: &[String], tpgid: i64) -> Option<(String, String)> {
+    let f: Vec<&str> = line.splitn(6, '\t').collect();
+    if f.len() != 6 || f[0] != p.pane || f[1] != p.server {
+        return None;
+    }
+    let pid: i64 = f[2].parse().ok()?;
+    if f[3] != "0" || f[4] != "0" || pid <= 0 || tpgid != pid {
+        return None;
+    }
+    crate::proc::shell_that_stays(argv).then(|| (f[0].to_string(), f[5].to_string()))
 }
 
 /// The name a window opened for a conversation gets when it is not going back
@@ -679,5 +742,47 @@ mod tests {
             &d
         ));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn argv(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Typed into only when every condition holds: the alternative to a new
+    /// pane is keys landing in a terminal somebody else may be using.
+    #[test]
+    fn a_resume_is_typed_only_into_a_shell_waiting_at_its_prompt() {
+        let p = place(); // pane %26 on server 100.1690000000
+        let ok = "%26\t100.1690000000\t4242\t0\t0\t/w/had";
+        let bash = argv(&["-bash"]);
+        assert_eq!(
+            shell_at(ok, &p, &bash, 4242),
+            Some(("%26".into(), "/w/had".into()))
+        );
+        assert!(shell_at(ok, &p, &argv(&["/usr/bin/zsh", "-l"]), 4242).is_some());
+        // something running in it: the foreground group is that command's
+        assert_eq!(shell_at(ok, &p, &bash, 5000), None);
+        // a command shell, the way taimux opens a pane, exits with its command
+        assert_eq!(
+            shell_at(ok, &p, &argv(&["sh", "-c", "command claude"]), 4242),
+            None
+        );
+        // not a shell at all
+        assert_eq!(shell_at(ok, &p, &argv(&["vim", "x"]), 4242), None);
+        // dead, or in copy mode, which would take the keys as its own
+        assert_eq!(
+            shell_at("%26\t100.1690000000\t4242\t1\t0\t/w", &p, &bash, 4242),
+            None
+        );
+        assert_eq!(
+            shell_at("%26\t100.1690000000\t4242\t0\t1\t/w", &p, &bash, 4242),
+            None
+        );
+        // another server's pane by the same id, or a pane that has gone
+        assert_eq!(
+            shell_at("%26\t999.1\t4242\t0\t0\t/w", &p, &bash, 4242),
+            None
+        );
+        assert_eq!(shell_at("\t\t\t\t\t", &p, &bash, 4242), None);
     }
 }

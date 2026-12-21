@@ -56,6 +56,64 @@ pub fn parse_stat(stat: &str) -> Option<(i64, i64, i64)> {
     Some((pgrp, tty_nr, tpgid))
 }
 
+/// The shells a pane is opened on, by the name argv[0] gives them.
+const SHELLS: [&str; 6] = ["sh", "bash", "dash", "zsh", "ksh", "fish"];
+
+fn shell_name(argv: &[String]) -> Option<&str> {
+    let arg0 = argv.first()?;
+    let base = arg0
+        .rsplit('/')
+        .next()
+        .unwrap_or(arg0)
+        .trim_start_matches('-');
+    SHELLS.contains(&base).then_some(base)
+}
+
+/// The shell's name when this argv is a shell running a command string (`-c`,
+/// alone or in a cluster such as `-lc`), which exits when the command does.
+/// A login or interactive shell (`-bash`, `bash`, `zsh -l`) is not one.
+///
+/// Here rather than in `restart`, its first user, because resuming a past
+/// conversation into the pane it ran in asks the same question the other way
+/// round: whether the shell there is one that stays.
+pub fn command_shell(argv: &[String]) -> Option<String> {
+    let base = shell_name(argv)?;
+    argv[1..]
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
+        .then(|| base.to_string())
+}
+
+/// Whether this argv is a shell that stays: a login or interactive one, which
+/// takes typed commands, as opposed to one started to run a command string or
+/// a script.
+///
+/// A script matters as much as `-c`: `bash ./watch.sh` runs it without job
+/// control, so the script holds the terminal's foreground group exactly as an
+/// idle prompt would, and only the argv tells the two apart. So every argument
+/// has to be an option, bar the file `--rcfile` and `--init-file` name.
+pub fn shell_that_stays(argv: &[String]) -> bool {
+    if shell_name(argv).is_none() || command_shell(argv).is_some() {
+        return false;
+    }
+    let mut args = argv[1..].iter();
+    while let Some(a) = args.next() {
+        if a == "--rcfile" || a == "--init-file" {
+            args.next();
+        } else if !a.starts_with('-') && !a.starts_with('+') {
+            return false;
+        }
+    }
+    true
+}
+
+/// A process's foreground process group on its terminal, off `/proc`.
+pub fn tpgid_of(pid: i32) -> Option<i64> {
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    parse_stat(&stat).map(|(_, _, tpgid)| tpgid)
+}
+
 /// When the process started, in clock ticks since boot: field 22 of its stat,
 /// as written there. A pid is reused, a start time on top of it is not, which is
 /// what lets a file named after a pid be checked against the process now
@@ -265,5 +323,25 @@ mod children_tests {
     fn nothing_is_a_child_of_a_nonsense_pid() {
         assert!(children_of(0).is_empty());
         assert!(children_of(-1).is_empty());
+    }
+
+    #[test]
+    fn a_shell_that_stays_is_told_from_one_running_a_command() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(shell_that_stays(&a(&["-bash"])));
+        assert!(shell_that_stays(&a(&["/usr/bin/zsh", "-l"])));
+        assert!(shell_that_stays(&a(&["fish"])));
+        assert!(!shell_that_stays(&a(&[
+            "sh",
+            "-c",
+            "command claude --resume x"
+        ])));
+        assert!(!shell_that_stays(&a(&["bash", "-lc", "x"])));
+        assert!(!shell_that_stays(&a(&["claude", "--resume", "x"])));
+        // a script keeps the foreground group just as a prompt does
+        assert!(!shell_that_stays(&a(&["bash", "./watch.sh"])));
+        assert!(!shell_that_stays(&a(&["/bin/sh", "-e", "x.sh"])));
+        assert!(shell_that_stays(&a(&["bash", "--rcfile", "/tmp/rc", "-i"])));
+        assert!(!shell_that_stays(&[]));
     }
 }

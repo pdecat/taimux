@@ -1460,6 +1460,17 @@ id has changed.
 
 Enter then puts the conversation back by the first of these that holds:
 
+0. **The pane it ran in**, when it is still there on the same tmux server and
+   sits at the shell claude left behind, waiting at its prompt: the resume is
+   typed there, the way a [restart](#taimux-restart) types one (`C-c` to clear
+   the line, then the command), behind a `cd` when the shell has moved away
+   from the conversation's directory since. Every part of that is checked,
+   because the alternative to a new pane is keys typed into a terminal you may
+   be using: the pane is alive and not in copy mode, its root is a login or
+   interactive shell (not a `sh -c`, the way taimux opens a pane, nor a shell
+   running a script), and nothing but that shell is in the terminal's
+   foreground. Anything else, or a pane that refuses the keys, falls through to
+   the rest of this list.
 1. **The window it ran in**, by its id on the same tmux server, wherever that
    window has been moved or however renamed since. The conversation gets a pane
    of its own there, split below the window's last one, and `select-layout -E`
@@ -1502,9 +1513,11 @@ against a throwaway tmux server, or the [demo](#demo), has a cache of its own.
 - **Enter refuses if the directory has gone**, rather than falling back to
   `$HOME`. A session resumed in the wrong directory writes its history into a
   different project, and does it silently.
-- **Never this pane.** The picker is opened *from* somewhere, and taking that
-  pane would be a jump that destroys where you jumped from. A conversation goes
-  [back where it ran](#back-where-it-ran), or into a window of its own.
+- **Not the pane you came from**, unless it is the conversation's own. The
+  picker is opened *from* somewhere, and taking that pane would be a jump that
+  destroys where you jumped from. A conversation goes
+  [back where it ran](#back-where-it-ran): its own pane when that one is idle
+  at a shell, else its window, else a window of its own.
 - **`Ctrl-x` says so.** There is no process to restart and no pane to type into,
   so the restart key explains itself instead of looking like a key that did
   nothing.
