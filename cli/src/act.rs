@@ -168,6 +168,26 @@ fn plan_panes(plan: &str) -> Vec<&str> {
     out
 }
 
+/// The plan's skipped lines, each a session and the exact reason it was left
+/// alone, as the plan prints them.
+fn plan_skipped(plan: &str) -> Vec<&str> {
+    let mut on = false;
+    let mut out = Vec::new();
+    for l in plan.lines() {
+        if l.starts_with("skipped (") {
+            on = true;
+            continue;
+        }
+        if on {
+            if !l.starts_with("  ") {
+                break; // the end of the list: a blank line, then a note
+            }
+            out.push(l);
+        }
+    }
+    out
+}
+
 fn count_in(plan: &str, heading: &str) -> Option<usize> {
     plan.lines()
         .find(|l| l.starts_with(heading))
@@ -181,6 +201,18 @@ fn why_for(plan: &str, pane: &str) -> Option<String> {
     plan.lines()
         .find(|l| l.contains(&needle))
         .map(|l| l.trim_start().to_string())
+}
+
+/// What a plan with no line about the pane printed, for the screen to quote:
+/// every line it has, since whatever went wrong is in there and a summary
+/// would be one more guess, and a line saying so when it printed nothing.
+fn unexplained(plan: &str) -> Vec<&str> {
+    let lines: Vec<&str> = plan.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        vec!["(nothing at all)"]
+    } else {
+        lines
+    }
 }
 
 /// Fire a restart and return AT ONCE, appending to the log beside everything
@@ -367,8 +399,18 @@ pub fn restart_one(exe: &str, pane: &str) {
 
     clear(&mut out);
     println!("\x1b[1mtaimux: {} will not restart cleanly\x1b[0m\n", pane);
+    // The plan names every pane `--pane` asks about, so a missing line means
+    // the plan itself did not come out (no installed version to read, a
+    // `restart` that failed to run). Its own words beat a guess at the reason.
     let Some(why) = why_for(&plan, pane) else {
-        println!("  Nothing to do: it is not a claude pane.\n");
+        println!(
+            "  The restart plan says nothing about {}. It printed:\n",
+            pane
+        );
+        for l in unexplained(&plan) {
+            println!("    {}", l);
+        }
+        println!();
         any_key();
         return;
     };
@@ -384,7 +426,7 @@ pub fn restart_one(exe: &str, pane: &str) {
     if !(forced.contains("\nto restart (") || forced.starts_with("to restart (")) {
         println!(
             "\n  Forcing would not help:\n  {}",
-            why_for(&forced, pane).unwrap_or_else(|| "same refusal".into())
+            why_for(&forced, pane).unwrap_or_else(|| unexplained(&forced).join("\n  "))
         );
         println!();
         any_key();
@@ -485,7 +527,7 @@ pub fn sweep(exe: &str) {
         };
         let planned = t.elapsed();
         let n = count_in(&plan, "to restart (").filter(|n| *n >= 1);
-        let skipped = count_in(&plan, "skipped (");
+        let skipped = plan_skipped(&plan);
 
         clear(&mut out);
         println!(
@@ -498,15 +540,29 @@ pub fn sweep(exe: &str) {
         );
 
         let Some(n) = n else {
-            if all {
-                println!("Nothing to restart. Every session is busy, waiting, or could");
-                println!("not be identified.");
+            // Each session left alone is named with the plan's own reason for
+            // it: a count under a guessed cause ("busy, waiting, or could not
+            // be identified") left the one that mattered to be found by hand.
+            if !plan.contains("nothing to restart.") {
+                // no plan came out at all, and what came out instead says why
+                println!("No restart plan. `taimux restart -n` printed:\n");
+                for l in unexplained(&plan) {
+                    println!("  {}", l);
+                }
+            } else if skipped.is_empty() {
+                println!(
+                    "Nothing to restart: {}.",
+                    if all {
+                        "no pane runs a claude session"
+                    } else {
+                        "every session is already on the installed version"
+                    }
+                );
             } else {
-                println!("Nothing to restart. Either every session is already on the");
-                println!("installed version, or the ones behind it are busy.");
-            }
-            if let Some(s) = skipped {
-                println!("\n  {} left alone.", s);
+                println!("Nothing to restart. Left alone, each for its reason:\n");
+                for l in &skipped {
+                    println!("{}", l);
+                }
             }
             println!();
             if all {
@@ -533,8 +589,11 @@ pub fn sweep(exe: &str) {
         for l in plan_panes(&plan) {
             println!("{}", l);
         }
-        if let Some(s) = skipped {
-            println!("\n  {} left alone (working, waiting, or unidentified).", s);
+        if !skipped.is_empty() {
+            println!("\n  Left alone, each for its reason:");
+            for l in &skipped {
+                println!("{}", l);
+            }
         }
         println!(
             "\n  {}",
@@ -619,7 +678,9 @@ fn plan_of(exe: &str, args: &[&str]) -> String {
             s.push_str(&String::from_utf8_lossy(&o.stderr));
             s
         })
-        .unwrap_or_default()
+        // Said rather than swallowed: an empty plan reads as "nothing about
+        // this pane", and the reason it is empty is the cause to show.
+        .unwrap_or_else(|e| format!("could not run `{} restart`: {}", exe, e))
 }
 
 // ── ctrl-o: carry a conversation into a different agent ─────────────────────
@@ -1143,6 +1204,43 @@ mod tests {
             Some("%77 main:1.1  2.1.100, run: rerun when idle")
         );
         assert_eq!(why_for(PLAN, "%99"), None);
+    }
+
+    /// The sweep names every session it leaves alone with its reason, so the
+    /// skip list comes out whole, and stops at the note a plan can end on.
+    #[test]
+    fn the_skip_list_comes_out_whole_and_nothing_after_it() {
+        assert_eq!(
+            plan_skipped(PLAN),
+            vec!["  %77 main:1.1  2.1.100, run: rerun when idle"]
+        );
+        let unresolved = "claude: 2.1.258 installed at /l\n\nnothing to restart.\n\n\
+                          skipped (2):\n\
+                          \x20 %3 w:1.1  2.1.100, unresolved: no candidate\n\
+                          \x20 pid 42  2.1.100, not a tmux pane: claude -p\n\
+                          \n\
+                          An unresolved pane means guessing, so it was left alone: restart it by hand\n";
+        assert_eq!(
+            plan_skipped(unresolved),
+            vec![
+                "  %3 w:1.1  2.1.100, unresolved: no candidate",
+                "  pid 42  2.1.100, not a tmux pane: claude -p"
+            ]
+        );
+        assert!(
+            plan_skipped("claude: 2.1.258 installed at /l\n\nnothing to restart.\n").is_empty()
+        );
+    }
+
+    /// A plan with no line about the pane is quoted rather than explained by a
+    /// guess, and one that printed nothing says so.
+    #[test]
+    fn a_plan_without_the_pane_is_quoted_as_it_is() {
+        assert_eq!(
+            unexplained("no claude installed under /l\n\n"),
+            vec!["no claude installed under /l"]
+        );
+        assert_eq!(unexplained(""), vec!["(nothing at all)"]);
     }
 
     /// A plan with nothing in it must not be read as having something: that is

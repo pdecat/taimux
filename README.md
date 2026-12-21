@@ -738,9 +738,11 @@ the pane.
 `Ctrl-x` restarts the highlighted row straight away when it can, **whatever its
 version**: it plans with `--include-current`, since picking a session by hand is
 reason enough, usually a changed environment or setting that only a new process
-reads. When it **can't**, it says why and offers to force it, because a silently
-declined keypress is indistinguishable from a key that does nothing. Forcing is
-`--include-busy`: it
+reads. When it **can't**, it gives the exact cause, the plan's own line for that
+pane, and offers to force it, because a silently declined keypress is
+indistinguishable from a key that does nothing. Should the plan have no line for
+the pane at all, the screen quotes what `taimux restart` printed instead of
+guessing at a cause. Forcing is `--include-busy`: it
 accepts losing an in-flight turn, and it still cannot skip the dialog check, so a
 pane holding a permission prompt is refused either way and nothing is ever
 answered on your behalf. Where forcing would not help at all (an unresolved
@@ -767,8 +769,8 @@ abandoned turn does.
 
 **`F8` asks first**, because a sweep touches panes you
 are not looking at and is not a decision you can take back one row at a time: it
-draws the plan over the picker, the panes it would restart and a count of the ones
-it would leave alone. `Y` is the default, so `Enter` goes ahead with the plan you
+draws the plan over the picker, the panes it would restart and every one it would
+leave alone, each with the plan's reason for it. `Y` is the default, so `Enter` goes ahead with the plan you
 just pressed `F8` to see. Anything that is not `Enter` or `y` cancels, which is
 stricter than `[Y/n]` usually reads: a cursor key reaches that prompt as an escape
 sequence, and "anything but `n`" would let a stray one start a sweep.
@@ -780,8 +782,8 @@ version too, and asks again. A third `F8` goes back to the outdated ones. It is
 some other reason than a version, typically a changed environment or setting
 that a session only reads when it starts. Only the version guard is lifted: a
 session that is working, waiting for an answer, holding an unsent draft or whose
-conversation cannot be identified is still left alone and counted, and so is the
-pane taimux runs in. A [background session no pane
+conversation cannot be identified is still left alone and listed with its
+reason, and so is the pane taimux runs in. A [background session no pane
 shows](#restarting-a-background-session) is added only when it is outdated,
 since its respawned worker starts from Claude Code's own daemon, with the
 daemon's environment rather than yours.
@@ -2069,7 +2071,10 @@ read real rather than padding.
 unread.
 
 Also `--update` (run `claude update` first), `--pane %id` (repeatable) and
-`--transcript PATH` for a pane you have identified yourself.
+`--transcript PATH` for a pane you have identified yourself. A pane `--pane`
+names always gets a line in the plan, planned or skipped with its reason, the
+reasons a whole plan keeps quiet about included: already on the installed
+version, running another agent, or no agent in it (or no such pane).
 
 Other stale claude processes that are **not** a pane's foreground job (Zed
 ACP, the daemon's pty hosts) are reported and never touched: they have no tty

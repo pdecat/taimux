@@ -500,9 +500,27 @@ pub fn plan(
     // Every pane's agent pid, so the non-pane sweep below can tell a session
     // that has a pane from one that has not.
     let mut matched: Vec<i32> = Vec::new();
+    // A pane `--pane` names gets a line whatever happens to it: planned, or
+    // skipped with its reason. Silence about the one pane asked for is what
+    // left ctrl-x guessing at why ("already on the installed version, or not a
+    // claude pane") while the plan knew. A pane only a whole plan looks at
+    // stays out of the skipped list when it is merely current or another
+    // agent's, which would bury the sweep's real refusals under every pane.
+    let named = |id: &str| o.only_panes.iter().any(|w| w == id);
+    let mut seen: Vec<&str> = Vec::new();
 
     for line in rows.lines() {
         let f: Vec<&str> = line.split('\t').collect();
+        if f.len() >= 4 && named(f[0]) {
+            seen.push(f[0]);
+        }
+        if f.len() >= 4 && f[3] != "claude" && named(f[0]) {
+            p.skipped.push(format!(
+                "{} {}  runs {}: only claude sessions can be restarted",
+                f[0], f[1], f[3]
+            ));
+            continue;
+        }
         if f.len() < 7 || f[3] != "claude" {
             continue;
         }
@@ -540,7 +558,14 @@ pub fn plan(
         };
 
         if ver == newver && !o.include_current {
-            continue; // nothing to gain from interrupting it
+            // nothing to gain from interrupting it, as far as the version goes
+            if named(id) {
+                p.skipped.push(format!(
+                    "{} {}  {}, already the installed version: --include-current restarts it anyway",
+                    id, tgt, ver
+                ));
+            }
+            continue;
         }
         if id == o.self_pane {
             p.skipped.push(format!(
@@ -724,6 +749,17 @@ pub fn plan(
             respawn: None,
             no_shell,
         });
+    }
+
+    for w in &o.only_panes {
+        if w.is_empty() {
+            p.skipped.push("--pane was given no pane id".to_string());
+        } else if !seen.contains(&w.as_str()) {
+            p.skipped.push(format!(
+                "{}  no agent runs in it, or there is no such pane: nothing to restart",
+                w
+            ));
+        }
     }
 
     // Background sessions no pane shows, which only a whole plan looks for:
@@ -2621,13 +2657,59 @@ mod plan_tests {
         assert!(p.skipped[0].contains("resolves to the same transcript as %1"));
     }
 
+    /// A pane `--pane` names is never passed over in silence: already current,
+    /// it is skipped with that as its reason, where a whole plan says nothing
+    /// about a current pane. The pane it does not name is not considered at all.
     #[test]
     fn only_panes_narrows_the_plan_without_changing_the_verdicts() {
         let mut o = opts();
         o.only_panes = vec!["%2".into()];
         let p = plan_of(&fake(), &o);
         assert!(p.go.is_empty());
-        assert!(p.skipped.is_empty()); // %1 was not considered at all
+        assert_eq!(
+            p.skipped,
+            ["%2 w:2.1  2.1.258, already the installed version: --include-current restarts it anyway"]
+        );
+    }
+
+    /// Every other way a named pane used to drop out of the plan unexplained
+    /// now has its line: another agent's pane, and a pane with no agent in it
+    /// or no pane at all. A whole plan still says nothing about another
+    /// agent's pane, which is not a refusal of anything asked for.
+    #[test]
+    fn a_named_pane_the_plan_cannot_take_says_why() {
+        let rows = format!("{}\n%5\tw:5.1\t/w\tcodex\t55\tcodex\tproj: codex", ROWS);
+        let run = |o: &Opts| {
+            plan(
+                &rows,
+                "2.1.258",
+                "/l/claude",
+                o,
+                &fake(),
+                "/nowhere",
+                &|| "[]".into(),
+            )
+        };
+
+        let mut o = opts();
+        o.only_panes = vec!["%5".into()];
+        assert_eq!(
+            run(&o).skipped,
+            ["%5 w:5.1  runs codex: only claude sessions can be restarted"]
+        );
+
+        o.only_panes = vec!["%9".into()];
+        assert_eq!(
+            run(&o).skipped,
+            ["%9  no agent runs in it, or there is no such pane: nothing to restart"]
+        );
+
+        o.only_panes = vec![String::new()];
+        assert_eq!(run(&o).skipped, ["--pane was given no pane id"]);
+
+        let p = run(&opts());
+        assert_eq!(p.go.len(), 1);
+        assert!(p.skipped.is_empty(), "{:?}", p.skipped);
     }
 
     /// --include-current takes a pane already on the installed version too, for a
