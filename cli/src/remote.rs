@@ -633,7 +633,21 @@ pub fn index_fetch(host: &str, dir: &Path) -> (i32, usize) {
     if rc != 0 {
         return (rc, 0);
     }
-    let n = now();
+    (rc, store_index(host, dir, &out, now()))
+}
+
+/// Write one host's `index-dump` answer under composite ids, and drop that
+/// host's files for every pane the answer left out.
+///
+/// The answer is the whole of what that host has indexed, so a pane missing
+/// from it has closed. Left to age out instead (a day, the indexer's
+/// `TAIMUX_SEARCH_KEEP_MIN`), its text went on matching: `snips` listed ha
+/// panes ha no longer had, next to the live one, and after that host's tmux
+/// restarts and hands the id to another pane, its old words would land on the
+/// new session's row. Only on an answer: a host that cannot be reached keeps
+/// what it had, and ages out as before.
+fn store_index(host: &str, dir: &Path, out: &str, n: i64) -> usize {
+    let mut kept = std::collections::HashSet::new();
     let mut got = 0;
     for line in out.lines() {
         let Some((pane, blob)) = line.split_once('\t') else {
@@ -645,9 +659,36 @@ pub fn index_fetch(host: &str, dir: &Path) -> (i32, usize) {
         let id = format!("{}:{}", host, pane);
         let f = dir.join(index::key_for(&id));
         let _ = std::fs::write(&f, format!("idx 0 {} {} -\n{}\n", n, id, blob));
+        kept.insert(id);
         got += 1;
     }
-    (rc, got)
+    // The file name narrows it, the header settles it: names are the id with
+    // every other character an underscore, so `ha_` and `ha` share a prefix.
+    let prefix = index::key_for(&format!("{}:%", host));
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !e.file_name().to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        let Some(id) = header_id(&e.path()) else {
+            continue;
+        };
+        if id.split_once(":%").is_some_and(|(h, _)| h == host) && !kept.contains(&id) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    got
+}
+
+/// The id an index file's header names (`idx 0 <when> <id> -`), reading the
+/// first line only.
+fn header_id(path: &Path) -> Option<String> {
+    use std::io::BufRead;
+    let mut line = String::new();
+    std::io::BufReader::new(std::fs::File::open(path).ok()?)
+        .read_line(&mut line)
+        .ok()?;
+    let cols: Vec<&str> = line.trim_end().split(' ').collect();
+    (cols.first() == Some(&"idx") && cols.len() >= 4).then(|| cols[3].to_string())
 }
 
 /// Every discovered host's index, on its own longer TTL.
@@ -802,6 +843,62 @@ mod tests {
             bounded(5, sh("printf 'a\\tb\\n'; exit 3")),
             (3, "a\tb\n".into())
         );
+    }
+
+    /// A host's answer is all it has, so its files for the panes it left out
+    /// go, and nothing else does: not another host's (`ha_` shares the file
+    /// name prefix with `ha`), not this machine's, not past conversations.
+    /// Live example: ha's `%6` and `%14` kept matching searches beside `%18`,
+    /// the one pane ha still had.
+    #[test]
+    fn an_answer_drops_the_panes_that_host_left_out() {
+        let d = fixture("idx");
+        let idx = |id: &str| {
+            std::fs::write(
+                d.join(index::key_for(id)),
+                format!("idx 0 100 {} -\nold words\n", id),
+            )
+            .unwrap()
+        };
+        for id in [
+            "ha:%6",
+            "ha:%14",
+            "ha_:%6",
+            "lap:%6",
+            "%6",
+            "dead:claude:/x",
+        ] {
+            idx(id);
+        }
+        let got = store_index("ha", &d, "%18\tnew words\n%6\tstill here\n", 200);
+        assert_eq!(got, 2);
+        let mut left: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| header_id(&e.path()))
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "%6",
+                "dead:claude:/x",
+                "ha:%18",
+                "ha:%6",
+                "ha_:%6",
+                "lap:%6"
+            ]
+        );
+        // the pane it kept is rewritten with what it said now
+        let kept = std::fs::read_to_string(d.join(index::key_for("ha:%6"))).unwrap();
+        assert_eq!(kept, "idx 0 200 ha:%6 -\nstill here\n");
+
+        // an empty answer is still an answer: nothing of ha's is left
+        assert_eq!(store_index("ha", &d, "", 300), 0);
+        assert!(!d.join(index::key_for("ha:%18")).exists());
+        assert!(!d.join(index::key_for("ha:%6")).exists());
+        assert!(d.join(index::key_for("ha_:%6")).exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -1083,7 +1083,9 @@ every project's file names in every conversation that ever touched it.
 
 **Other hosts' live panes are searched too**, by what each host indexed itself:
 once a minute the indexer asks every host it found for `taimux index-dump` over
-ssh and files the answer under that host's pane ids (`ha:%6`). Their past lists
+ssh and files the answer under that host's pane ids (`ha:%6`). An answer is all
+that host has, so a pane it leaves out is dropped from the search here, while a
+host that does not answer keeps what it had for a day. Their past lists
 stay where they are. Each answer is easily megabytes, and for a long time none
 arrived: the answer was read only once ssh had exited, ssh could not exit with
 more than a pipe's 64 KiB still to write, and the kill at the deadline looked
