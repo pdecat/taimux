@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.37.0](https://github.com/pdecat/taimux/compare/v0.36.0...v0.37.0) (2026-12-21)
+
+
+### Features
+
+* a past session resumes in its own pane when that pane sits idle at a shell ([8c65f54](https://github.com/pdecat/taimux/commit/8c65f5479c3a04b5be2fb52054b5a5d07a2f96ac))
+* a past session resumes in the window it ran in, and a window it opens is named ([9583876](https://github.com/pdecat/taimux/commit/95838764479352d209950b6095103a6ea75fa24f))
+* places are seeded from tmux-resurrect's saves, and `taimux places` lists them ([28ddda4](https://github.com/pdecat/taimux/commit/28ddda49d27b552e319612b1a57e4798a73f6768))
+
 ## [0.36.0](https://github.com/pdecat/taimux/compare/v0.35.1...v0.36.0) (2026-12-21)
 
 
