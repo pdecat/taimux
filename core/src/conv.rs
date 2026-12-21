@@ -203,10 +203,15 @@ fn from_rungs(pane: &str, cwd: &str, argv: &[String]) -> Option<Resolved> {
         }
     }
 
+    // An id is looked up under the cwd's project folder, but a PATH names its
+    // transcript outright, wherever that is, so it is not asked whether that
+    // folder exists. tmux-resurrect's rewrite resumes by path, and so does a
+    // conversation carried into another directory. Claude Code goes on writing
+    // to the file it was given, while its status file and its hook payload both
+    // point at `<the cwd's project>/<id>.jsonl`, which never exists (2.1.304).
+    // Bailing out on the missing folder left such a pane with no transcript at
+    // all: not indexed, not searchable, and refused by restart.
     let pdir = project_dir_for(cwd);
-    if !pdir.is_dir() {
-        return None;
-    }
     for (v, why) in [(sid, "--session-id in argv"), (res, "--resume in argv")] {
         let Some(v) = v else { continue };
         let p = if v.starts_with('/') {
@@ -431,6 +436,73 @@ mod attach_tests {
         // Any other claude in that pane still reads the map.
         let got = from_rungs("%7", "/work", &argv(&["claude"])).expect("resolved");
         assert_eq!((got.transcript, got.why), (stub, "pane map"));
+
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A conversation resumed by path from another directory: its transcript
+    /// stays in the project it was started in, while the cwd's project folder
+    /// does not exist and the map names a file in it that never will. Live
+    /// example on ha: `claude --resume ~/.claude/projects/-home-patrick/<id>.jsonl`
+    /// running in `~/.agents`, so no row for it was ever indexed.
+    #[test]
+    fn a_resume_path_is_found_where_the_cwd_has_no_project_folder() {
+        let _guard = crate::env::ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("jmrespath{}", std::process::id()));
+        let home = root.join("projects/-home-p");
+        let panes = root.join("tmux-panes");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&panes).unwrap();
+        std::env::set_var("CLAUDE_CONFIG_DIR", &root);
+        let tr = home.join("141ef49c-13a3-491e-917e-13596eff9b81.jsonl");
+        std::fs::write(&tr, "").unwrap();
+        // What the hook wrote: the cwd's project, where nothing is.
+        std::fs::write(
+            panes.join("14.json"),
+            format!(
+                r#"{{"transcript_path":"{}","cwd":"/home/p/.agents"}}"#,
+                root.join("projects/-home-p--agents")
+                    .join("141ef49c-13a3-491e-917e-13596eff9b81.jsonl")
+                    .display()
+            ),
+        )
+        .unwrap();
+        let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let path = tr.display().to_string();
+
+        let got = from_rungs(
+            "%14",
+            "/home/p/.agents",
+            &argv(&["claude", "--resume", &path]),
+        );
+        assert_eq!(
+            got,
+            Some(Resolved {
+                transcript: tr.clone(),
+                why: "--resume in argv"
+            })
+        );
+
+        // A path to nothing is still nothing…
+        let gone = home.join("0badc0de.jsonl").display().to_string();
+        assert_eq!(
+            from_rungs(
+                "%14",
+                "/home/p/.agents",
+                &argv(&["claude", "--resume", &gone])
+            ),
+            None
+        );
+        // …and a bare id is still only looked for under the cwd's project.
+        assert_eq!(
+            from_rungs(
+                "%14",
+                "/home/p/.agents",
+                &argv(&["claude", "--resume", "141ef49c-13a3-491e-917e-13596eff9b81"])
+            ),
+            None
+        );
 
         std::env::remove_var("CLAUDE_CONFIG_DIR");
         let _ = std::fs::remove_dir_all(&root);

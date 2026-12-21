@@ -1864,7 +1864,11 @@ was actually here:
    stops a nested `claude -p` (it inherits `$TMUX_PANE`) handing over its
    throwaway session;
 3. an explicit **`--resume` in the live argv**, which covers every pane a
-   previous restart relaunched. A *forked* session is the trap: it runs as
+   previous restart relaunched. An id is looked for under the cwd's project, but
+   a path is taken wherever it points, since that is how a resurrected pane and a
+   conversation carried into another directory run: Claude Code keeps writing to
+   the file it was given, while its hook names one under the cwd's project that
+   does not exist. A *forked* session is the trap: it runs as
    `--session-id <new> --fork-session --resume <PARENT>`, so the `--resume` value
    names somebody else's conversation and the id is taken instead;
 4. the **pane title** against the titles each recent transcript recorded, in both
