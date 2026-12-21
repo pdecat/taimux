@@ -19,6 +19,7 @@ pub mod json;
 pub mod log;
 pub mod panes;
 pub mod paths;
+pub mod place;
 pub mod proc;
 pub mod restarting;
 pub mod sha256;

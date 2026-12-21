@@ -439,17 +439,21 @@ pub fn sessions_scan(live: &[(String, PathBuf)], others: &[(String, String, Stri
     });
 
     let mut body = index::header(now());
+    // The live ones, for `place`: this is the one moment a conversation and the
+    // pane it runs in are both known, for every agent alike.
+    let mut on_panes: Vec<(String, String, String)> = Vec::new();
     for (past, line) in all.iter().zip(lines) {
         let meta = line.into_inner().ok().flatten().unwrap_or_default();
+        let pane = pane_of(past.agent, &past.key);
+        if pane.starts_with('%') {
+            on_panes.push((pane.clone(), past.agent.to_string(), past.key.clone()));
+        }
         body.push_str(&format!(
             "{}\t{}\t{}\t{}\t{}\n",
-            past.mtime,
-            pane_of(past.agent, &past.key),
-            past.agent,
-            past.key,
-            meta
+            past.mtime, pane, past.agent, past.key, meta
         ));
     }
+    taimux_core::place::record_live(&on_panes);
     // Never replace a good cache with an empty one, and never with half a file:
     // two pickers may be reading it while this writes.
     if body.lines().count() < 2 {
@@ -624,6 +628,8 @@ pub fn pass(rows: &str, search: bool, sessions: bool) {
             index_dead();
         }
         prune();
+        // On its own rule and its own daily clock: see `place::prune`.
+        taimux_core::place::prune();
     }
 }
 

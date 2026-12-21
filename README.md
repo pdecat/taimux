@@ -1280,8 +1280,10 @@ column is its worker's, painted yellow when it is behind, or empty for a parked
 job, which runs nothing. A parked job is listed as waiting on an answer, since
 that is what agent view keeps it for.
 
-**Enter** attaches it, `command claude attach <id>` in a new window in its
-directory, which starts a worker for one parked with none. From then on a pane
+**Enter** attaches it, `command claude attach <id>` in its directory, which
+starts a worker for one parked with none. It opens
+[back in the window its conversation last ran in](#back-where-it-ran) when that
+window is still there, else in a window of its own, named after it. From then on a pane
 shows it, so it leaves this list for the live ones. The **preview** shows what the
 job last said about where it stands (for a parked one, what it is waiting for,
 read off `~/.claude/jobs/<id>/state.json`), then its last few turns.
@@ -1331,7 +1333,8 @@ past sessions                                                              712/7
 How long ago it stopped goes where a pane label would, because that column is the
 one thing a past session cannot have and the one thing you sort them by in your
 head. **Enter** opens the conversation again, **in its own tool**, in the
-directory it ran in. The **preview** shows how it left off, the last few turns
+directory it ran in, and [back in the tmux window it ran in](#back-where-it-ran)
+when that window is still there. The **preview** shows how it left off, the last few turns
 with your own prompt among them. And typing here searches
 [what was said](#searching-what-a-session-said) from the start, no `Ctrl-t`
 needed, which is half the reason to have them: what you remember about last
@@ -1441,6 +1444,53 @@ switch included, so the note never promises a row that `Tab` then fails to show.
 It is only worked out when this list comes up empty: anywhere else it would be a
 second layout on every keystroke, for a line nobody sees.
 
+### Back where it ran
+
+A pane id dies with its pane, so nothing tmux keeps can say where an ended
+conversation used to be. taimux remembers it instead: which session and which
+window each conversation was last seen in, under
+`${XDG_STATE_HOME:-~/.local/state}/taimux/places/`, one small file per
+conversation. Two things write it. The [indexer](#searching-what-a-session-said)
+records every live conversation it can name, for every agent, each time the
+picker opens, and Claude Code's `SessionStart` hook records the pane a session
+starts in (or moves onto with `/clear`), which covers a session the picker was
+never opened during. It is kept past a reboot on purpose: that is when it is
+worth most, once tmux-resurrect has brought the windows back by name and every
+id has changed.
+
+Enter then puts the conversation back by the first of these that holds:
+
+1. **The window it ran in**, by its id on the same tmux server, wherever that
+   window has been moved or however renamed since. The conversation gets a pane
+   of its own there, split below the window's last one, and `select-layout -E`
+   evens out only the column or row it landed in, so a hand-made layout keeps
+   its shape. A window with no room for another pane gets a window beside it
+   instead, in the same session, under its name.
+2. **A window in the same session under the same name**, which is how a window
+   comes back after a reboot. Only a name somebody chose counts: with tmux's
+   `automatic-rename` on, every window running claude is called `claude`, so
+   that name would pick one at random.
+3. **A window of its own in the same session**, when the window has gone and
+   the session has not.
+4. **A window of its own wherever you are**, when the session has gone too, or
+   the conversation was never seen in tmux here.
+
+**A window of its own is named.** tmux would call it after what runs in it,
+`claude` or `codex`, in a session whose other windows all carry names somebody
+chose. It gets the name of the window the conversation ran in when somebody
+chose that one, else the last component of its directory (`~` for the home
+directory), and `-n` turns `automatic-rename` off for it, so the name stays put
+while the agent runs. A [handoff](#carrying-a-conversation-into-another-agent),
+an [atuin thread](#atuin-threads) and a
+[background session](#background-sessions-not-attached) get named windows the
+same way; a background session also goes back into its conversation's window.
+
+The record is forgotten once nothing could resume it: when its conversation's
+file is deleted, or, for a conversation kept in a database rather than a file,
+180 days after it was last seen. That runs at most once a day, and never by
+whether the sessions cache still lists the conversation, since a picker run
+against a throwaway tmux server, or the [demo](#demo), has a cache of its own.
+
 ### A few decisions worth knowing
 
 - **There is no cap.** There used to be one, at the newest 200, and what it cost
@@ -1452,8 +1502,9 @@ second layout on every keystroke, for a line nobody sees.
 - **Enter refuses if the directory has gone**, rather than falling back to
   `$HOME`. A session resumed in the wrong directory writes its history into a
   different project, and does it silently.
-- **A new window, not this pane.** The picker is opened *from* somewhere, and
-  taking that pane would be a jump that destroys where you jumped from.
+- **Never this pane.** The picker is opened *from* somewhere, and taking that
+  pane would be a jump that destroys where you jumped from. A conversation goes
+  [back where it ran](#back-where-it-ran), or into a window of its own.
 - **`Ctrl-x` says so.** There is no process to restart and no pane to type into,
   so the restart key explains itself instead of looking like a key that did
   nothing.
@@ -1515,7 +1566,9 @@ want Claude to finish; a Claude session whose directory you want Gemini to look
 at. It is the thing rses existed for, and the reason a conversation is worth
 finding in the first place is often that you want a different tool on it.
 
-It opens a new window running the target agent with one prompt already typed:
+It opens a new window running the target agent with one prompt already typed,
+named after the window the conversation ran in when somebody chose that name,
+else after its directory (see [back where it ran](#back-where-it-ran)):
 
 ```
 Continue this work. You are picking up from a Claude Code session.
@@ -2211,7 +2264,11 @@ should imitate neither.
   [transcript index](#searching-what-a-session-said), the list of
   [conversations](#past-sessions) and the pane scan behind a keystroke are
   cached there too, for the same reason: none of it is worth keeping across a
-  reboot, and all of it is cheap to rebuild.
+  reboot, and all of it is cheap to rebuild. The one exception is which window
+  each conversation last ran in, which nothing can rebuild once the pane has
+  gone and which is worth most right after a reboot: it is kept under
+  `${XDG_STATE_HOME:-~/.local/state}/taimux/places/` (see
+  [back where it ran](#back-where-it-ran)).
 - **A paste that lands while the picker is open cannot escape it.** The picker
   asks the terminal for bracketed paste, so a paste arrives as one event
   carrying its own text and can never be mistaken for Enter.
@@ -2551,6 +2608,7 @@ manager).
 
 ```sh
 rm ~/.local/bin/taimux
+rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/taimux"  # where conversations ran
 # then remove the "# taimux" block from ~/.tmux.conf.local (Oh My Tmux) or
 # ~/.tmux.conf (plain tmux)
 ```

@@ -6,6 +6,9 @@
 //! Without the hash, half of those sessions can only show `?` where their
 //! directory goes, and the directory is a column you read every row by.
 //!
+//! `place` names its files with it too, after a conversation's agent and key:
+//! a key is a path or an id, and either can be longer than a file name may be.
+//!
 //! Eighty lines of FIPS 180-4 rather than a crate: this is the only hash in the
 //! project, it will never need another algorithm, and the `sqlite` feature is
 //! already the one dependency `core` takes. The known-answer tests below are the

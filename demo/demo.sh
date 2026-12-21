@@ -210,6 +210,7 @@ export PATH="$RBIN:\$PATH"
 # demo showed a remote row matching a word only a local session had said.
 export XDG_RUNTIME_DIR="$DEMO_DIR/run-remote"
 export CLAUDE_CONFIG_DIR="$DEMO_DIR/claude-remote"
+export XDG_STATE_HOME="$DEMO_DIR/state-remote"
 # What sshd tells everything behind one connection, and the same for every call
 # here, as it is for calls that share a ControlMaster: it is how the jump picks
 # out the client in the ssh pane from any other client of that server.
@@ -235,6 +236,9 @@ export PATH="$BIN:$PATH"
 # leaves no caches, hook lines or restart log behind in the real one.
 export XDG_RUNTIME_DIR="$DEMO_DIR/run"
 mkdir -p "$XDG_RUNTIME_DIR"
+# The window each conversation last ran in is the one thing kept past a boot,
+# under XDG_STATE_HOME, so it goes in the demo's dir too.
+export XDG_STATE_HOME="$DEMO_DIR/state"
 # Same for the Claude Code side of it. Transcript search reads conversations out
 # of here, so pointing it at the demo's own directory is what lets a synthetic
 # session have something to say without going anywhere near a real one.

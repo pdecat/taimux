@@ -325,7 +325,21 @@ pub fn run(runtime_dir: PathBuf) -> i32 {
             }
         }
     }
+    // Where the session starts (or `/clear` moves it onto a new conversation),
+    // kept past the pane so Enter on its past row can put it back there: see
+    // `place`. Claude's only, since its transcript path is the key the past
+    // list knows its conversations by. One tmux call, on this event alone.
+    if event == "SessionStart" && read_comm(pid).is_some_and(|c| is_claude_comm(c.trim())) {
+        if let Some(tr) = json_str(common, "transcript_path").filter(|t| !t.is_empty()) {
+            crate::place::record_pane(&pane, "claude", &tr);
+        }
+    }
     0
+}
+
+/// `claude`, or the version a self-updated claude's binary is named after.
+fn is_claude_comm(comm: &str) -> bool {
+    comm == "claude" || (is_agent_comm(comm) && !AGENTS.contains(&comm))
 }
 
 // ---- moved out of main.rs: reading back what the hook above wrote.
@@ -477,6 +491,17 @@ mod tests {
         let pairs = [(10, "bash", 20), (20, "2.1.239", 1)];
         let (c, p) = chain(&pairs);
         assert_eq!(agent_pid(10, &c, &p), Some(20));
+    }
+
+    /// Only claude's `SessionStart` records where it runs, and a self-updated
+    /// claude's binary is named after its version.
+    #[test]
+    fn only_claude_records_its_place() {
+        assert!(is_claude_comm("claude"));
+        assert!(is_claude_comm("2.1.339"));
+        assert!(!is_claude_comm("codex"));
+        assert!(!is_claude_comm("gemini"));
+        assert!(!is_claude_comm("bash"));
     }
 
     #[test]

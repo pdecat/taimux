@@ -245,7 +245,8 @@ fn handoff_main(a: &[String]) -> i32 {
         );
         return 1;
     }
-    if taimux_core::tmux::run(&["new-window", "-c", &cwd, &cmd]) {
+    let name = taimux_core::place::window_name(&agent, &key, &cwd);
+    if taimux_core::tmux::new_window(None, &name, &cwd, &cmd) {
         0
     } else {
         eprintln!("taimux handoff: tmux would not open a window");

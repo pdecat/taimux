@@ -101,7 +101,8 @@ pub fn switch_local(pane: &str, zoom: bool) -> bool {
     run(&["switch-client", "-t", &sess])
 }
 
-/// Open a past conversation again, in its own tool, in the directory it ran in.
+/// Open a past conversation again, in its own tool, in the directory it ran in,
+/// and in the window it ran in when that window is still there (see `place`).
 ///
 /// **Through `command`**, so no shell alias fires and tmux-resurrect can read the
 /// pane's argv back later. And it refuses when the directory has gone rather than
@@ -137,15 +138,96 @@ pub fn resume_dead(agent: &str, key: &str, cwd: &str) -> Result<(), String> {
     }
     // tmux hands this string to a shell, and everything variable in it was
     // quoted once, by the agent that built it.
-    if run(&["new-window", "-c", cwd, &cmd]) {
+    if open_at(&crate::place::spot_for(agent, key, cwd), cwd, &cmd) {
         Ok(())
     } else {
         Err("tmux would not open a window".into())
     }
 }
 
-/// Attach a background session no pane shows, in a window of its own:
-/// `claude attach <job>`, which also starts a worker for a job parked with none.
+/// Run `line` from `start` at a spot `place` chose, and take the client there.
+///
+/// **Into a window**: a pane of its own, split below the window's last one so
+/// the panes already there keep their order, then `select-layout -E` on it,
+/// which evens out only the column or row it landed in and leaves the rest of
+/// the layout alone. A window with no room for another pane is not a failure:
+/// the conversation gets a window of its own beside it, in the same session,
+/// under that window's name.
+///
+/// **A window of its own** is named, because tmux would otherwise name it after
+/// what runs in it, and a session full of windows called `claude` says nothing.
+pub fn open_at(spot: &crate::place::Spot, start: &str, line: &str) -> bool {
+    use crate::place::Spot;
+    match spot {
+        Spot::Into {
+            window,
+            session,
+            name,
+        } => {
+            let last = ask(&["list-panes", "-t", window, "-F", "#{pane_id}"])
+                .and_then(|o| o.lines().last().map(str::to_string));
+            let pane = last.and_then(|last| {
+                ask(&[
+                    "split-window",
+                    "-v",
+                    "-t",
+                    &last,
+                    "-c",
+                    start,
+                    "-P",
+                    "-F",
+                    "#{pane_id}",
+                    line,
+                ])
+            });
+            match pane {
+                Some(pane) => {
+                    if pane.starts_with('%') {
+                        run(&["select-layout", "-E", "-t", &pane]);
+                        switch_local(&pane, env::on("TAIMUX_ZOOM"));
+                    }
+                    true
+                }
+                None => new_window(Some(session), name, start, line),
+            }
+        }
+        Spot::Window { session, name } => new_window(session.as_deref(), name, start, line),
+    }
+}
+
+/// Open a window running `line` from `start`, named `name`: in `session` when
+/// one is given, and the client taken there, else wherever the client is, as a
+/// plain `new-window` would.
+///
+/// `-n` also turns tmux's automatic-rename off for the window, so the name
+/// stays put while the agent runs. An empty name is left to tmux.
+pub fn new_window(session: Option<&str>, name: &str, start: &str, line: &str) -> bool {
+    let target = session.map(|s| format!("={}:", s));
+    let mut args = vec!["new-window", "-c", start];
+    if !name.is_empty() {
+        args.extend(["-n", name]);
+    }
+    if let Some(t) = &target {
+        args.extend(["-t", t.as_str()]);
+    }
+    args.extend(["-P", "-F", "#{pane_id}", line]);
+    match ask(&args) {
+        Some(pane) => {
+            // A window in another session is selected THERE, which moves no
+            // client: the switch does.
+            if session.is_some() && pane.starts_with('%') {
+                switch_local(&pane, false);
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// Attach a background session no pane shows: `claude attach <job>`, which also
+/// starts a worker for a job parked with none. In the window its conversation
+/// last ran in when that is still there, like any resume, else a window of its
+/// own.
 ///
 /// Through `command`, as every line taimux types is, so a shell alias for
 /// `claude` cannot shift the subcommand out of its place. In the job's own
@@ -160,12 +242,12 @@ pub fn attach_job(job: &str) -> Result<(), String> {
     } else {
         home.as_str()
     };
-    if run(&[
-        "new-window",
-        "-c",
-        start,
-        &format!("command claude attach {}", found.id),
-    ]) {
+    let key = found
+        .transcript()
+        .map(|t| t.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let spot = crate::place::spot_for("claude", &key, &found.cwd);
+    if open_at(&spot, start, &format!("command claude attach {}", found.id)) {
         Ok(())
     } else {
         Err("tmux would not open a window".into())
@@ -178,7 +260,9 @@ pub fn attach_job(job: &str) -> Result<(), String> {
 /// here, else the same spot in a checkout of the same repository, else where it
 /// was asked from) and its line opens with that `cd`, so `-c` is only where the
 /// shell starts: the conversation's directory when it is here, `$HOME` when it
-/// is not, which for a thread from another machine is the usual case.
+/// is not, which for a thread from another machine is the usual case. The
+/// window is named after that directory all the same, since it is the
+/// conversation's project wherever it lands.
 ///
 /// Not through `command` like taimux's own lines: this one is atuin's, quoted
 /// by atuin, and run by a shell that has no aliases to dodge.
@@ -189,7 +273,12 @@ pub fn open_atuin_line(cwd: &str, line: &str) -> bool {
     } else {
         &home
     };
-    run(&["new-window", "-c", start, line])
+    new_window(
+        None,
+        &crate::place::name_for(cwd, &home, crate::atuin::AGENT),
+        start,
+        line,
+    )
 }
 
 /// The directory a past conversation ran in, off the sessions cache (or the

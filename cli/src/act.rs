@@ -1012,7 +1012,10 @@ pub fn handoff_one(pane: &str) {
         return;
     };
 
-    if taimux_core::tmux::run(&["new-window", "-c", &cwd, &cmd]) {
+    // Named after the window the conversation ran in, or its project, rather
+    // than after whatever tmux would call it: `claude`, `codex`.
+    let name = taimux_core::place::window_name(&agent, &key, &cwd);
+    if taimux_core::tmux::new_window(None, &name, &cwd, &cmd) {
         return; // the new window is the feedback
     }
     clear(&mut out);

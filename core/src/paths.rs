@@ -58,6 +58,23 @@ fn own_dir_under(root: &Path) -> Option<PathBuf> {
     (m.is_dir() && m.uid() == uid).then_some(d)
 }
 
+/// Where this tool keeps what has to outlive a boot: `$XDG_STATE_HOME/taimux`,
+/// else `~/.local/state/taimux`, the directory the XDG spec names for it.
+///
+/// Almost nothing goes here. Everything else taimux keeps is rebuilt from the
+/// panes and the conversations on disk in one pass, so it belongs in the runtime
+/// directory and dies with the session. What a pass cannot rebuild is what tmux
+/// forgets: which window a conversation used to run in, which is worth most
+/// right after a reboot, once tmux-resurrect has brought the windows back by
+/// name and every pane id has changed (see `place`).
+pub fn state_dir() -> PathBuf {
+    if let Some(x) = std::env::var_os("XDG_STATE_HOME").filter(|x| !x.is_empty()) {
+        return PathBuf::from(x).join("taimux");
+    }
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()))
+        .join(".local/state/taimux")
+}
+
 /// The daemon's socket.
 ///
 /// Overridable because the suite needs to point a client at a path nothing is

@@ -35,6 +35,10 @@ trap 'rm -rf "$TMP"' EXIT
 # live state nor leave anything of its own in it. (The hook section below re-exports
 # this to the same place, and reads on that.)
 export XDG_RUNTIME_DIR="$TMP/run"
+# …and the one thing taimux keeps past a boot, which window each conversation
+# ran in, under XDG_STATE_HOME: a run would otherwise record its fixture panes
+# into the developer's real ~/.local/state.
+export XDG_STATE_HOME="$TMP/state"
 
 # Transcript search and the ended list OFF by default, for the same reason as
 # federation above: they read real transcripts out of ~/.claude and fire a
@@ -568,6 +572,11 @@ cat > "$FAKETMUX/tmux" <<'FAKED'
 [ "$1" = -u ] && shift   # taimux starts every tmux with -u: see the no-locale section
 printf 'tmux %s\n' "$*" >> "$TMUXLOG"
 case "$*" in
+  # The windows a recorded place is matched against, and the panes of the one
+  # it goes back into: whatever the test put in FAKEWINDOWS, and two panes.
+  "list-windows "*)          [ -n "${FAKEWINDOWS:-}" ] && printf '%b\n' "$FAKEWINDOWS" ;;
+  "list-panes -t "*)         printf '%%41\n%%42\n' ;;
+  "split-window "*)          [ "${FAKESPLIT:-}" = full ] && exit 1; printf '%%99\n' ;;
   *"#{session_name}"*)       printf 'fakesess\n' ;;
   *"#{window_zoomed_flag}"*) printf '0\n' ;;
 esac
@@ -592,6 +601,52 @@ has "enter resumes it in a new window"  "$OUT" "new-window -c /tmp/muxhop-w-one"
 has "…on the transcript itself"         "$OUT" "--resume $A"
 has '…through `command`, so no alias fires and resurrect can see it' \
     "$OUT" "command claude"
+# A window tmux names itself is called `claude`, in a session whose other
+# windows all have names somebody chose, so it is named after the project.
+has "…named after its project, not after claude" "$OUT" "-n muxhop-w-one"
+hasnt "…and with nowhere recorded, nothing is split" "$OUT" "split-window"
+
+# Where it ran, as the indexer or its SessionStart hook would have recorded it:
+# window @5, called `had`, in session `main`, on tmux server `100.1`.
+PLACES="$XDG_STATE_HOME/taimux/places"; mkdir -p "$PLACES"
+place() { # server session window index named name
+  printf 'p1\t1700000000\t%s\t%s\t%s\t%s\t%s\t%%26\tclaude\t%s\t%s\n' \
+    "$1" "$2" "$3" "$4" "$5" "$A" "$6" \
+    > "$PLACES/$(printf 'claude\t%s' "$A" | sha256sum | cut -c1-32)"
+}
+place 100.1 main @5 2 1 had
+OUT="$(FAKEWINDOWS='@5\t100.1\tmain\t2\t0\thad' sw "dead:claude:$A")"
+has "the window it ran in takes it back, as a pane below its last" "$OUT" \
+    "split-window -v -t %42 -c /tmp/muxhop-w-one"
+has "…on the transcript itself"                "$OUT" "--resume $A"
+has "…evening out only the column it landed in" "$OUT" "select-layout -E -t %99"
+has "…and the client goes there"               "$OUT" "switch-client -t fakesess"
+hasnt "…and no window is opened for it"         "$OUT" "new-window"
+# After a reboot every id is new, and tmux-resurrect brings the window back by
+# session and name, which is what finds it.
+OUT="$(FAKEWINDOWS='@0\t200.9\tmain\t1\t0\tha\n@3\t200.9\tmain\t2\t0\thad' sw "dead:claude:$A")"
+has "on a new tmux server it is found by session and name" "$OUT" "split-window -v -t %42"
+has "…and only that window's panes are asked for"         "$OUT" "list-panes -t @3"
+# A window with no room for another pane gets one beside it, under its name.
+OUT="$(FAKESPLIT=full FAKEWINDOWS='@5\t100.1\tmain\t2\t0\thad' sw "dead:claude:$A")"
+has "a full window gets a window beside it, in its session, under its name" "$OUT" \
+    "new-window -c /tmp/muxhop-w-one -n had -t =main:"
+# The window has gone and the session has not: a window of its own, there.
+OUT="$(FAKEWINDOWS='@0\t200.9\tmain\t1\t0\tha' sw "dead:claude:$A")"
+has "a window that has gone comes back by name, in its session" "$OUT" \
+    "new-window -c /tmp/muxhop-w-one -n had -t =main:"
+hasnt "…and nothing else is split for it"   "$OUT" "split-window"
+# The session has gone too: where the client is, still under the window's name.
+OUT="$(FAKEWINDOWS='@0\t200.9\tadm\t1\t0\tgopass' sw "dead:claude:$A")"
+has "a session that has gone leaves it where the client is" "$OUT" \
+    "new-window -c /tmp/muxhop-w-one -n had -P"
+# An automatic name is whatever ran in the window, so it finds nothing and is
+# handed to nobody: every window running claude is called claude.
+place 100.1 main @5 2 0 claude
+OUT="$(FAKEWINDOWS='@7\t200.9\tmain\t2\t1\tclaude' sw "dead:claude:$A")"
+hasnt "an automatic name finds no window"     "$OUT" "split-window"
+has "…and is not reused: the project's is"    "$OUT" "-n muxhop-w-one -t =main:"
+rm -rf "$PLACES"
 # It refuses rather than falling back to $HOME: a session resumed in the wrong
 # directory writes its history into a different project, silently.
 sed -i "s|\t/tmp/muxhop-w-one\t|\t/nowhere/at/all\t|" "$SF"
