@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.34.0](https://github.com/pdecat/taimux/compare/v0.33.1...v0.34.0) (2026-12-21)
+
+
+### Features
+
+* F8 pressed again on its plan restarts every session, not only the outdated ones ([fd96c11](https://github.com/pdecat/taimux/commit/fd96c11deb6f267a6d8f62f454bab5123b7f7c5e))
+
 ## [0.33.1](https://github.com/pdecat/taimux/compare/v0.33.0...v0.33.1) (2026-12-18)
 
 
