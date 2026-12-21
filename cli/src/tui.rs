@@ -714,8 +714,9 @@ fn header(
     if script {
         // "outdated" and not "stale", which it said until the list of those rows
         // got a Tab stop of its own: two words for one thing on the same screen
-        // reads as two different things.
-        h.push_str("   f6: hand off   f7: restart   f8: restart all outdated");
+        // reads as two different things. "twice" is f8 pressed again on the
+        // plan it draws, which widens it to every session (see `act::sweep`).
+        h.push_str("   f6: hand off   f7: restart   f8: restart outdated (twice: all)");
     }
     // Last, in key order, so it is the first thing a narrow popup cuts. Bound on
     // every list, the past one included, as f4 is.
@@ -2550,7 +2551,8 @@ pub fn run(src: Source) -> std::io::Result<Outcome> {
                             repaint(&mut term);
                             // Same as ctrl-x, and this is the press it was
                             // REPORTED on: a sweep restarts every outdated
-                            // session at once, so the scan that follows it is the
+                            // session at once (or every session, after a second
+                            // f8 on its plan), so the scan that follows it is the
                             // slowest one the picker ever runs.
                             app.rebuild();
                             app.start_refresh();

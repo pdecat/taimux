@@ -227,21 +227,28 @@ fn detached(
         .stderr(err)
 }
 
-pub fn restart_detached(exe: &str, pane: &str, force: bool) {
-    let log = taimux_core::paths::runtime_dir().join("restart.log");
-    note(if pane.is_empty() {
-        "all outdated panes"
-    } else {
-        pane
-    });
+/// The `restart` a detached job runs: one pane, or the whole plan when `pane`
+/// is empty, with `restart`'s own `flags` passed through as they are,
+/// `--include-busy` for a forced ctrl-x and `--include-current` for a sweep of
+/// every session.
+fn restart_args(pane: &str, flags: &[&str]) -> Vec<String> {
     let mut args: Vec<String> = vec!["restart".into(), "-y".into()];
     if pane.starts_with('%') {
         args.push("--pane".into());
         args.push(pane.into());
     }
-    if force {
-        args.push("--include-busy".into());
-    }
+    args.extend(flags.iter().map(|f| f.to_string()));
+    args
+}
+
+pub fn restart_detached(exe: &str, pane: &str, flags: &[&str]) {
+    let log = taimux_core::paths::runtime_dir().join("restart.log");
+    note(match pane {
+        "" if flags.contains(&"--include-current") => "all panes",
+        "" => "all outdated panes",
+        p => p,
+    });
+    let args = restart_args(pane, flags);
     let Ok(out) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -349,7 +356,7 @@ pub fn restart_one(exe: &str, pane: &str) {
 
     let plan = plan_of(exe, &["-n", "--pane", pane]);
     if plan.contains("\nto restart (") || plan.starts_with("to restart (") {
-        restart_detached(exe, pane, false);
+        restart_detached(exe, pane, &[]);
         return;
     }
 
@@ -396,7 +403,7 @@ pub fn restart_one(exe: &str, pane: &str) {
     };
     println!();
     if go {
-        restart_detached(exe, pane, true);
+        restart_detached(exe, pane, &["--include-busy"]);
         println!(
             "\n  Forced, detached. Watch the version, or read\n  {}",
             taimux_core::paths::runtime_dir()
@@ -410,12 +417,46 @@ pub fn restart_one(exe: &str, pane: &str) {
     }
 }
 
-/// f8: restart every outdated session, after showing the plan and asking.
+/// What a key pressed on the sweep's screen asks for.
+#[derive(Debug, PartialEq)]
+enum Answer {
+    /// Go ahead with the plan on screen.
+    Go,
+    /// Show the other plan: every session after the outdated ones, and back.
+    Flip,
+    /// Anything else, an unreadable terminal included.
+    No,
+}
+
+/// Read a key on the sweep's screen, which has a plan to go ahead with or not.
+///
+/// Only Enter and y say yes, and only to a plan. **F8 flips, it never says
+/// yes**: a second F8 draws the plan for every session and asks again, so the
+/// yes is still an Enter on a plan that is on screen. Taking F8 twice as a yes
+/// would make a sweep far too easy to start, and every other function key
+/// still cancels, as ESC does.
+fn sweep_answer(p: &Pressed, has_plan: bool) -> Answer {
+    match p {
+        Pressed::F(8) => Answer::Flip,
+        Pressed::Key(c) if has_plan && restart::confirm_yes(&c.to_string()) => Answer::Go,
+        _ => Answer::No,
+    }
+}
+
+/// f8: restart every outdated session, after showing the plan and asking, and
+/// f8 again on that screen: every session, the up-to-date ones too.
 ///
 /// "outdated" throughout, which is the word the picker's own list of those rows
 /// uses: the border label, the header hint and this screen are all reached in
 /// one keypress of each other, and two words for one thing there read as two
 /// different things.
+///
+/// Every session is `restart --include-current`, which lifts the version guard
+/// and nothing else, so the plan for it still leaves busy, waiting and
+/// unidentified sessions alone. It is a second press on the same screen rather
+/// than a key of its own because it is the same decision made wider, taken
+/// after seeing the narrower plan, and because the phone's key bar has no free
+/// key that every terminal passes through (F11 is full screen in most).
 pub fn sweep(exe: &str) {
     let mut out = std::io::stdout();
     // Timed, and written down when it fires. A sweep is the one press that can
@@ -425,65 +466,134 @@ pub fn sweep(exe: &str) {
     // to this same log, which is what lets the two halves be read as one
     // timeline.
     let at = std::time::Instant::now();
-    let plan = plan_of(exe, &["-n"]);
-    let planned = at.elapsed();
-    let n = count_in(&plan, "to restart (");
-    let skipped = count_in(&plan, "skipped (");
+    // Which plan is on screen: the outdated sessions, which is what f8 opens on,
+    // or every session.
+    let mut all = false;
+    loop {
+        let t = std::time::Instant::now();
+        let plan = if all {
+            plan_of(exe, &["-n", "--include-current"])
+        } else {
+            plan_of(exe, &["-n"])
+        };
+        let planned = t.elapsed();
+        let n = count_in(&plan, "to restart (").filter(|n| *n >= 1);
+        let skipped = count_in(&plan, "skipped (");
 
-    clear(&mut out);
-    println!("\x1b[1mtaimux: restart every outdated session\x1b[0m\n");
+        clear(&mut out);
+        println!(
+            "\x1b[1mtaimux: {}\x1b[0m\n",
+            if all {
+                "restart every session"
+            } else {
+                "restart every outdated session"
+            }
+        );
 
-    let Some(n) = n.filter(|n| *n >= 1) else {
-        println!("Nothing to restart. Either every session is already on the");
-        println!("installed version, or the ones behind it are busy.");
+        let Some(n) = n else {
+            if all {
+                println!("Nothing to restart. Every session is busy, waiting, or could");
+                println!("not be identified.");
+            } else {
+                println!("Nothing to restart. Either every session is already on the");
+                println!("installed version, or the ones behind it are busy.");
+            }
+            if let Some(s) = skipped {
+                println!("\n  {} left alone.", s);
+            }
+            println!();
+            if all {
+                any_key();
+                return;
+            }
+            // Offered here above all: every session being current is exactly
+            // when a restart for some other reason gets asked for.
+            print!("  f8: every session, the up-to-date ones too. Any other key goes back.");
+            let _ = out.flush();
+            let k = read_one_key();
+            if let Pressed::Unreadable = k {
+                // As `any_key` says it, for the same reason.
+                println!("\r\n  (no readable terminal to wait on, so this was not held)");
+                let _ = out.flush();
+            }
+            if sweep_answer(&k, false) == Answer::Flip {
+                all = true;
+                continue;
+            }
+            return;
+        };
+
+        for l in plan_panes(&plan) {
+            println!("{}", l);
+        }
         if let Some(s) = skipped {
-            println!("\n  {} left alone.", s);
+            println!("\n  {} left alone (working, waiting, or unidentified).", s);
+        }
+        println!(
+            "\n  {}",
+            if all {
+                "f8: only the outdated ones"
+            } else {
+                "f8: every session, the up-to-date ones too"
+            }
+        );
+        print!("\n\x1b[1mRestart {} session(s)?\x1b[0m [Y/n] ", n);
+        let _ = out.flush();
+        let k = read_one_key();
+        // An unreadable terminal declines, which is the safe default, but it SAYS
+        // so: a silent "no" here is indistinguishable from the user answering n,
+        // and the two want very different things done about them.
+        if let Pressed::Unreadable = k {
+            print!("\r\n  (no readable terminal to answer on, so nothing was restarted)");
         }
         println!();
-        any_key();
-        return;
-    };
-
-    for l in plan_panes(&plan) {
-        println!("{}", l);
-    }
-    if let Some(s) = skipped {
-        println!("\n  {} left alone (working, waiting, or unidentified).", s);
-    }
-    print!("\n\x1b[1mRestart {} session(s)?\x1b[0m [Y/n] ", n);
-    let _ = out.flush();
-    // An unreadable terminal declines, which is the safe default, but it SAYS
-    // so: a silent "no" here is indistinguishable from the user answering n,
-    // and the two want very different things done about them.
-    let go = match read_one_key() {
-        Pressed::Key(c) => restart::confirm_yes(&c.to_string()),
-        // Only Enter and y say yes. F8 pressed twice would be a quicker yes to
-        // a sweep, and a far too easy one.
-        Pressed::F(_) => false,
-        Pressed::Unreadable => {
-            print!("\r\n  (no readable terminal to answer on, so nothing was restarted)");
-            false
+        match sweep_answer(&k, true) {
+            Answer::Flip => {
+                // Planning takes a moment, and the screen it replaces would
+                // otherwise sit there looking like the key did nothing.
+                println!(
+                    "\n  planning {}…",
+                    if all {
+                        "the outdated ones"
+                    } else {
+                        "every session"
+                    }
+                );
+                let _ = out.flush();
+                all = !all;
+                continue;
+            }
+            Answer::Go => {
+                note(&format!(
+                    "sweep{}: {} to restart, plan took {:.1}s, {:.1}s from keypress to firing",
+                    if all { " of every session" } else { "" },
+                    n,
+                    planned.as_secs_f32(),
+                    at.elapsed().as_secs_f32()
+                ));
+                restart_detached(exe, "", if all { &["--include-current"] } else { &[] });
+                // A session already current keeps its version, so the column
+                // says nothing about it: the ↻ its row carries until it is back
+                // is what to watch then.
+                println!(
+                    "\nStarted, detached. Watch the {}, or read\n{}",
+                    if all {
+                        "rows marked ↻"
+                    } else {
+                        "version column"
+                    },
+                    taimux_core::paths::runtime_dir()
+                        .join("restart.log")
+                        .display()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+            }
+            Answer::No => {
+                println!("\nNothing restarted.");
+                std::thread::sleep(std::time::Duration::from_millis(700));
+            }
         }
-    };
-    println!();
-    if go {
-        note(&format!(
-            "sweep: {} to restart, plan took {:.1}s, {:.1}s from keypress to firing",
-            n,
-            planned.as_secs_f32(),
-            at.elapsed().as_secs_f32()
-        ));
-        restart_detached(exe, "", false);
-        println!(
-            "\nStarted, detached. Watch the version column, or read\n{}",
-            taimux_core::paths::runtime_dir()
-                .join("restart.log")
-                .display()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(1200));
-    } else {
-        println!("\nNothing restarted.");
-        std::thread::sleep(std::time::Duration::from_millis(700));
+        return;
     }
 }
 
@@ -876,6 +986,52 @@ mod tests {
         assert!(matches!(decode_key(b"\r"), Pressed::Key('\r')));
         assert!(matches!(decode_key(b"yes\r"), Pressed::Key('y')));
         assert!(matches!(decode_key(b"3"), Pressed::Key('3')));
+    }
+
+    /// On the sweep's screen F8 shows the other plan and never says yes, Enter
+    /// and y say yes only to a plan, and every other key cancels.
+    #[test]
+    fn f8_on_the_sweep_flips_the_plan_and_only_enter_goes() {
+        use super::{decode_key, sweep_answer, Answer};
+        let a = |b: &[u8], plan: bool| sweep_answer(&decode_key(b), plan);
+        // F8 flips, with a plan or without one, so pressing it twice from the
+        // picker is a wider plan on screen, not a sweep started
+        assert_eq!(a(b"\x1b[19~", true), Answer::Flip);
+        assert_eq!(a(b"\x1b[19~", false), Answer::Flip);
+        assert_eq!(a(b"\r", true), Answer::Go);
+        assert_eq!(a(b"y", true), Answer::Go);
+        // nothing to go ahead with: Enter goes back to the picker
+        assert_eq!(a(b"\r", false), Answer::No);
+        assert_eq!(a(b"y", false), Answer::No);
+        // a shifted F8 is not F8, another function key, an arrow, n, Esc
+        for k in [
+            &b"\x1b[19;2~"[..],
+            b"\x1b[18~",
+            b"\x1b[20~",
+            b"\x1b[A",
+            b"n",
+            b"\x1b",
+        ] {
+            assert_eq!(a(k, true), Answer::No, "{k:?}");
+        }
+        assert_eq!(sweep_answer(&super::Pressed::Unreadable, true), Answer::No);
+    }
+
+    /// What each acting key ends up running: ctrl-x one pane, forced or not,
+    /// and f8 the whole plan, outdated sessions or every one.
+    #[test]
+    fn each_restart_runs_with_its_own_flags() {
+        use super::restart_args;
+        assert_eq!(restart_args("%7", &[]), ["restart", "-y", "--pane", "%7"]);
+        assert_eq!(
+            restart_args("%7", &["--include-busy"]),
+            ["restart", "-y", "--pane", "%7", "--include-busy"]
+        );
+        assert_eq!(restart_args("", &[]), ["restart", "-y"]);
+        assert_eq!(
+            restart_args("", &["--include-current"]),
+            ["restart", "-y", "--include-current"]
+        );
     }
 
     /// A detached job must not hold the terminal it was detached from.

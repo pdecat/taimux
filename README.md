@@ -704,7 +704,7 @@ Inside the picker:
 | `F2` / `Ctrl-/` | toggle the preview             |
 | `F7` / `Ctrl-x` | restart the highlighted claude session onto the installed version |
 | `F6` / `Ctrl-o` | [carry this conversation into a different agent](#carrying-a-conversation-into-another-agent) |
-| `F8`           | restart every [outdated](#sessions-running-outdated-code) claude session, after showing the plan and asking, [background sessions no pane shows](#restarting-a-background-session) included |
+| `F8`           | restart every [outdated](#sessions-running-outdated-code) claude session, after showing the plan and asking, [background sessions no pane shows](#restarting-a-background-session) included. `F8` again on that plan: every session, the up-to-date ones too (see below) |
 | `Ctrl-w`       | delete the last word of the query (`Alt-Backspace` too) |
 | `Ctrl-h`       | delete a character, as `Backspace` does |
 | `F9` / `Ctrl-u` | clear the query                |
@@ -768,6 +768,27 @@ it would leave alone. `Y` is the default, so `Enter` goes ahead with the plan yo
 just pressed `F8` to see. Anything that is not `Enter` or `y` cancels, which is
 stricter than `[Y/n]` usually reads: a cursor key reaches that prompt as an escape
 sequence, and "anything but `n`" would let a stray one start a sweep.
+
+**`F8` again restarts every session**, not only the outdated ones: pressed on
+that plan, it redraws it for every session, the ones already on the installed
+version too, and asks again. A third `F8` goes back to the outdated ones. It is
+[`taimux restart --include-current`](#taimux-restart), for a restart wanted for
+some other reason than a version, typically a changed environment or setting
+that a session only reads when it starts. Only the version guard is lifted: a
+session that is working, waiting for an answer, holding an unsent draft or whose
+conversation cannot be identified is still left alone and counted, and so is the
+pane taimux runs in. A [background session no pane
+shows](#restarting-a-background-session) is added only when it is outdated,
+since its respawned worker starts from Claude Code's own daemon, with the
+daemon's environment rather than yours.
+
+`F8` only ever switches between the two plans, it **never says yes**: pressing
+it twice from the picker shows the wider plan and waits for `Enter` on it, so
+the decision is still taken with the plan on screen. Where nothing is outdated
+the screen says so and offers the same `F8` instead of an upgrade, since every
+session being current is exactly when a restart for some other reason gets
+asked for. A session already current keeps its version once restarted, so the
+yellow says nothing there: its row's `↻` is what to watch.
 
 The restart itself runs **detached** either way. It waits up to 12s for a session
 to exit and then polls for it to come back, and the picker hands a command the
@@ -1902,7 +1923,8 @@ line that brings it back. Should a pane still vanish during a run, the run says
 the session was **not resumed**, prints the command that resumes it, and counts
 it as lost rather than as left alone.
 
-`--include-current` takes panes **already on the installed version** as well,
+`--include-current` takes panes **already on the installed version** as well
+(`F8` twice in the picker, see [Usage](#usage)),
 for a restart wanted for some other reason: a session reads its environment and
 some settings only when it starts (Claude Code fixes the scratchpad path it hands
 the model, for one, so a changed `CLAUDE_CODE_TMPDIR` reaches a session only
