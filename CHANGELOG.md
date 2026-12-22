@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.40.2](https://github.com/pdecat/taimux/compare/v0.40.1...v0.40.2) (2026-12-22)
+
+
+### Bug fixes
+
+* a background session is found by what was said in it ([9d5657e](https://github.com/pdecat/taimux/commit/9d5657e8c669ddc88476c556747d677f7eba6119))
+
 ## [0.40.1](https://github.com/pdecat/taimux/compare/v0.40.0...v0.40.1) (2026-12-22)
 
 
