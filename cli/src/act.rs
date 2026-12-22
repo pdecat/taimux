@@ -276,6 +276,20 @@ fn restart_args(pane: &str, flags: &[&str]) -> Vec<String> {
     args
 }
 
+/// Whether a restart run is going on, which the next one waits for.
+fn behind_another() -> bool {
+    taimux_core::lock::Lock::held(&taimux_core::restarting::run_lock())
+}
+
+/// What a sweep says once it is fired.
+fn fired(queued: bool) -> &'static str {
+    if queued {
+        "Queued: it starts when the restart run going on now is done."
+    } else {
+        "Started, detached."
+    }
+}
+
 pub fn restart_detached(exe: &str, pane: &str, flags: &[&str]) {
     note(match pane {
         "" if flags.contains(&"--include-current") => "all panes",
@@ -401,7 +415,15 @@ pub fn restart_one(exe: &str, pane: &str) {
     // made the key look broken.
     let plan = plan_of(exe, &["-n", "--pane", pane, "--include-current"]);
     if plan.contains("\nto restart (") || plan.starts_with("to restart (") {
+        let queued = behind_another();
         restart_detached(exe, pane, &["--include-current"]);
+        // Otherwise the row's ↻ is the answer, and this one's can be minutes away.
+        if queued {
+            clear(&mut out);
+            println!("\x1b[1mtaimux: {} is restarted next\x1b[0m\n", pane);
+            println!("  Another restart run is going on. This one starts when it is done.");
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        }
         return;
     }
 
@@ -637,12 +659,14 @@ pub fn sweep(exe: &str) {
                     planned.as_secs_f32(),
                     at.elapsed().as_secs_f32()
                 ));
+                let queued = behind_another();
                 restart_detached(exe, "", if all { &["--include-current"] } else { &[] });
                 // A session already current keeps its version, so the column
                 // says nothing about it: the ↻ its row carries until it is back
                 // is what to watch then.
                 println!(
-                    "\nStarted, detached. Watch the {}, or read\n{}",
+                    "\n{} Watch the {}, or read\n{}",
+                    fired(queued),
                     if all {
                         "rows marked ↻"
                     } else {
@@ -904,9 +928,11 @@ pub fn switch_models(exe: &str) {
         return;
     }
     note(&format!("model {} to {}: {}", from, to, sessions(n)));
+    let queued = behind_another();
     run_detached(exe, &["model", &from, &to, "-y"].map(String::from));
     println!(
-        "\nStarted, detached. Watch the rows marked ↻, or read\n{}",
+        "\n{} Watch the rows marked ↻, or read\n{}",
+        fired(queued),
         taimux_core::paths::runtime_dir()
             .join("restart.log")
             .display()

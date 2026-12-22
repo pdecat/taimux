@@ -40,92 +40,10 @@
 //!   half a gigabyte to get it back. Only another host's entries expire on age,
 //!   since their own fetch is what maintains them.
 
-use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use taimux_core::{conv, index};
-
-/// The one thing here that is not std. `flock` is in libc, which is already
-/// linked; declaring the three symbols needed is smaller and more honest than
-/// taking a dependency to reach them, and this is the whole of the FFI surface.
-mod ffi {
-    extern "C" {
-        pub fn flock(fd: i32, operation: i32) -> i32;
-    }
-    pub const LOCK_EX: i32 = 2;
-    pub const LOCK_NB: i32 = 4;
-    pub const LOCK_UN: i32 = 8;
-}
-
-/// An exclusive lock on the pass, released when this value drops OR when the
-/// process dies, whichever comes first.
-pub struct Lock {
-    file: File,
-}
-
-impl Lock {
-    /// Take it, or report that somebody else has it.
-    ///
-    /// Non-blocking on purpose: an indexer that cannot get the lock has nothing
-    /// to do, because the holder is about to do it.
-    pub fn take(path: &Path) -> Option<Lock> {
-        if let Some(d) = path.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(path)
-            .ok()?;
-        let rc = unsafe { ffi::flock(file.as_raw_fd(), ffi::LOCK_EX | ffi::LOCK_NB) };
-        if rc != 0 {
-            return None;
-        }
-        Some(Lock { file })
-    }
-
-    /// How long ago a pass last started, from the lock file's own mtime.
-    ///
-    /// An EMPTY lock file has never been stamped, and reads as forever ago. That
-    /// distinction is load-bearing: taking the lock creates the file, which sets
-    /// its mtime to now, so an age read from the mtime alone would throttle the
-    /// very first pass and the index would never be built at all. The one byte
-    /// `stamp` writes is what says a pass has actually run.
-    pub fn age(&self) -> u64 {
-        let Ok(m) = self.file.metadata() else {
-            return u64::MAX;
-        };
-        if m.len() == 0 {
-            return u64::MAX;
-        }
-        m.modified()
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(u64::MAX)
-    }
-
-    /// Mark a pass as starting now.
-    pub fn stamp(&mut self) {
-        // Writing a byte is what moves the mtime; the content is never read, and
-        // the file is truncated first so it cannot grow without bound.
-        let _ = self.file.set_len(0);
-        let _ = self.file.seek(SeekFrom::Start(0));
-        let _ = self.file.write_all(b"1");
-        let _ = self.file.flush();
-    }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        unsafe { ffi::flock(self.file.as_raw_fd(), ffi::LOCK_UN) };
-    }
-}
 
 fn now() -> i64 {
     SystemTime::now()
@@ -639,6 +557,7 @@ pub fn pass(rows: &str, search: bool, sessions: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use taimux_core::lock::Lock;
 
     /// The field positions of the scan row, pinned. Reading the version column
     /// as a pid is exactly the mistake this port made, and nothing failed loudly

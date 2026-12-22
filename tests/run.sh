@@ -2067,6 +2067,22 @@ MOFAKE
   morun O5.5/xh -y >/dev/null; r=$?
   eq  "one model alone is refused"               "1" "$r"
 
+  # Two restart runs never overlap: this one is asked for while another, a plain
+  # `flock` here, has its turn, and only then looks at what there is to restart.
+  mkdir -p "$MOH/run/taimux"
+  ( flock 9; sleep 1 ) 9> "$MOH/run/taimux/restart.lock" &
+  sleep 0.3
+  moturn() {
+    PATH="$MOH/ft:$PATH" TMUXLOG="$MOLOG" MOTTY="$MOTTY" MOCWD="$TMP" HOME="$MOH" \
+      XDG_RUNTIME_DIR="$MOH/run" TAIMUX_REMOTE=0 "$MOBIN" restart "$@" 2>&1
+  }
+  hasnt "a dry run does not wait for a restart run" "$(moturn -n)" "waiting for it"
+  MOOUT="$(moturn -y)"
+  has "…a run that would restart something does"  "$MOOUT" "waiting for it to finish"
+  has "…and plans once it has its turn"           "${MOOUT#*waiting}" "nothing to restart."
+  hasnt "…and the next has nobody to wait for"    "$(moturn -y)" "waiting for it"
+  wait
+
   # The picker's front end to it, F12, on a real terminal of its own: the menus
   # are answered as a hand would, and the last question with a no.
   motmux new-window "PATH='$MOH/ft:$PATH' TMUXLOG='$MOLOG' MOTTY='$MOTTY' MOCWD='$TMP' HOME='$MOH' \

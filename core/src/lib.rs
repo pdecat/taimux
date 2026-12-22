@@ -17,6 +17,7 @@ pub mod handoff;
 pub mod hook;
 pub mod index;
 pub mod json;
+pub mod lock;
 pub mod log;
 pub mod model;
 pub mod panes;

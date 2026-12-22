@@ -2038,6 +2038,16 @@ The dialog check is **never** skipped, `--include-busy` or not: an `Enter` sent 
 a pane showing a permission prompt picks its highlighted option and approves a
 tool call nobody approved.
 
+**One run at a time.** A sweep of thirty sessions takes minutes, and a second one,
+or a `Ctrl-x` on a pane it has not come to yet, waits for it: from the plan to the
+last pane a run holds `$XDG_RUNTIME_DIR/taimux/restart.lock`, which the kernel
+lets go of if it dies. The run that waited makes its plan then, leaving out what
+the one before it has just restarted. Run at once, two of them typed into the
+same panes. A dry run waits for nothing, and a run that asks does not hold
+anything while it waits for the answer. Just before it touches a pane, a run also
+checks that the session there is still the one it planned for, and leaves the
+pane alone, saying so, when it was closed or restarted by hand meanwhile.
+
 A pane with **no shell under claude** is **respawned** rather than typed into.
 The resume command normally goes into the shell claude leaves behind, but a pane
 whose own process is claude (opened as `tmux new-window 'claude ...'`, which is

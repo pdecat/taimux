@@ -1085,6 +1085,25 @@ pub fn skipped_pane(line: &str) -> Option<(&str, &str)> {
         .then(|| (pane, why.trim()))
 }
 
+/// Take out of a plan the sessions `since` says were started since the run was
+/// asked for, by the run it waited behind, and what to print for them. Not
+/// among the skipped, whose reasons are put on their rows as a restart that fell
+/// short: these got the restart they were asked for.
+pub fn leave_out(p: &mut Plan, since: &dyn Fn(i32) -> bool) -> Vec<String> {
+    let mut said = Vec::new();
+    let mut gone = |pid: i32, who: String| {
+        let done = since(pid);
+        if done {
+            said.push(format!("{}  already restarted by the run before", who));
+        }
+        !done
+    };
+    p.go.retain(|g| gone(g.pid, format!("{} {}", g.pane, g.target)));
+    p.go_bg
+        .retain(|b| gone(b.pid, format!("{} background", b.id)));
+    said
+}
+
 /// The plan, as the reader sees it. Byte-for-byte what bash printed, because the
 /// only way to know a port of this is right is to compare it.
 pub fn render(p: &Plan) -> String {
@@ -1164,6 +1183,9 @@ pub enum Outcome {
     /// claude exited, so there was neither a shell to type into nor a dead pane
     /// to respawn.
     PaneRunsOn,
+    /// The session planned for was gone before anything was done, so what is in
+    /// the pane now is somebody else's, and was not touched.
+    Replaced,
 }
 
 /// The few things a restart does to the outside world, so the sequence can be
@@ -1171,6 +1193,8 @@ pub enum Outcome {
 pub trait Driver {
     fn send_keys(&self, pane: &str, keys: &[&str]) -> bool;
     fn alive(&self, pid: i32) -> bool;
+    /// Whether that pid is still a claude, which a pid handed out again is not.
+    fn is_claude(&self, pid: i32) -> bool;
     /// `None` when the pane no longer exists, else whether it is a dead pane.
     fn pane_dead(&self, pane: &str) -> Option<bool>;
     fn sleep_ms(&self, ms: u64);
@@ -1196,6 +1220,9 @@ impl Driver for LiveDriver {
     }
     fn alive(&self, pid: i32) -> bool {
         alive(pid)
+    }
+    fn is_claude(&self, pid: i32) -> bool {
+        version_of_pid(pid, &versions_dir()).is_some()
     }
     fn pane_dead(&self, pane: &str) -> Option<bool> {
         pane_dead_of(
@@ -1311,6 +1338,12 @@ pub fn restart_pane(g: &Planned) -> Outcome {
 
 /// `restart_pane` against any driver.
 pub fn restart_pane_with(d: &dyn Driver, g: &Planned) -> Outcome {
+    // A plan is minutes old by its last pane. A session that ended meanwhile, or
+    // was restarted by hand, leaves the wait below nothing to wait for, and the
+    // resume command would go straight to whatever has the pane now.
+    if !d.is_claude(g.pid) {
+        return Outcome::Replaced;
+    }
     // Before claude is touched, so a pane that cannot be kept is not touched
     // at all.
     let _kept = match g.no_shell {
@@ -1507,6 +1540,9 @@ pub fn fell_short(g: &Planned, o: &Outcome) -> Option<(String, bool)> {
             "respawned, but its client did not exit: attach it by hand".to_string()
         }
         Outcome::StillRunning => "did not exit, left alone".to_string(),
+        Outcome::Replaced => {
+            "its session ended or was restarted after the plan was made, left alone".to_string()
+        }
         Outcome::TypeFailed => format!(
             "exited, but typing the resume command failed: resume it with `{}` in {}",
             g.cmd, g.cwd
@@ -2363,6 +2399,26 @@ mod plan_tests {
         assert!(p.skipped[0].contains("this pane"), "{:?}", p.skipped);
         // %2 says nothing of its model, which is a reason and not a guess
         assert!(p.skipped[1].contains("which model"), "{:?}", p.skipped);
+    }
+
+    /// The run that waited finds a session the run before it has just restarted,
+    /// and is not asked to do it twice.
+    #[test]
+    fn a_session_restarted_while_the_run_waited_is_left_out() {
+        let mut e = fake();
+        e.resolved
+            .insert("%2".into(), Ok("/t/b.jsonl\tpane map".into()));
+        let o = Opts {
+            include_current: true,
+            ..opts()
+        };
+        let mut p = plan_of(&e, &o);
+        assert_eq!(p.go.len(), 2);
+        let said = leave_out(&mut p, &|pid| pid == 22);
+        assert_eq!(p.go.len(), 1);
+        assert_eq!(p.go[0].pane, "%1");
+        assert_eq!(said, ["%2 w:2.1  already restarted by the run before"]);
+        assert!(p.skipped.is_empty(), "no failure on its row");
     }
 
     /// `claude respawn` takes no model, so neither kind of background session
@@ -3302,12 +3358,17 @@ mod plan_tests {
         /// every respawn-pane: (cwd, cmd)
         respawned: std::cell::RefCell<Vec<(String, String)>>,
         terminated: std::cell::Cell<bool>,
+        /// the pane still has the session the plan was made for
+        planned_for: bool,
     }
 
     impl Driver for FakeDriver {
         fn send_keys(&self, _pane: &str, keys: &[&str]) -> bool {
             self.sent.borrow_mut().push(keys.join(" "));
             self.after == Some(false) && self.typing_works
+        }
+        fn is_claude(&self, _pid: i32) -> bool {
+            self.planned_for
         }
         fn alive(&self, _pid: i32) -> bool {
             let n = self.polls.get();
@@ -3350,6 +3411,7 @@ mod plan_tests {
             remains: std::cell::RefCell::new(Vec::new()),
             keeping_works: true,
             respawn_works: true,
+            planned_for: true,
             respawned: std::cell::RefCell::new(Vec::new()),
             terminated: std::cell::Cell::new(false),
         }
@@ -3367,6 +3429,22 @@ mod plan_tests {
             cwd: "/w/proj".into(),
             transcript: "/t/6ee3107d.jsonl".into(),
             no_shell,
+        }
+    }
+
+    /// What the pane runs by then is not what the plan was about: not a key goes
+    /// to it, and nothing of tmux's is changed for it either.
+    #[test]
+    fn a_session_gone_since_the_plan_is_not_touched() {
+        for no_shell in [false, true] {
+            let mut d = driver(0, Some(false));
+            d.planned_for = false;
+            let g = planned("%1", 11, "command claude --resume /t/a.jsonl", no_shell);
+            let o = restart_pane_with(&d, &g);
+            assert_eq!(o, Outcome::Replaced);
+            assert!(d.sent.borrow().is_empty() && d.remains.borrow().is_empty());
+            let (line, lost) = fell_short(&g, &o).unwrap();
+            assert!(line.contains("left alone") && !lost);
         }
     }
 

@@ -44,6 +44,16 @@ pub const HOLD: Duration = Duration::from_secs(40);
 /// by hand stops saying it failed.
 pub const FAILED_FOR: Duration = Duration::from_secs(30 * 60);
 
+/// What a restart run holds from its plan to its last pane, so that no two of
+/// them are at it at once. A sweep of thirty sessions takes minutes, and a second
+/// one, or a `Ctrl-x` on a pane the first had not come to yet, once had both
+/// typing into the same panes: the first came to a session the second had just
+/// started, found the one it had planned for gone, and typed the resume command
+/// into the new one.
+pub fn run_lock() -> PathBuf {
+    crate::paths::runtime_dir().join("restart.lock")
+}
+
 fn dir() -> PathBuf {
     crate::paths::runtime_dir().join("restarting")
 }

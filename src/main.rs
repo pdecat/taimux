@@ -305,6 +305,12 @@ fn restart_args(a: &[String]) -> Result<RestartRun, String> {
     Ok(r)
 }
 
+fn epoch() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
 /// `taimux model`: which model every claude session is on, or, given two,
 /// every session on the first restarted onto the second.
 fn model_main(a: &[String]) -> i32 {
@@ -392,15 +398,37 @@ fn restart_main(run: &RestartRun) -> i32 {
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_else(|| "[]".to_string())
     };
-    let plan = taimux_cli::restart::plan(
-        &taimux_core::panes::agent_rows(),
-        &newver,
-        &launcher,
-        o,
-        &env,
-        &vdir,
-        &agents,
-    );
+    // One run at a time, from the plan to the last pane (see
+    // `restarting::run_lock`). A run that had to wait plans after the one before
+    // it, not from what it saw when it was asked for.
+    let asked_at = epoch();
+    let my_turn = || {
+        taimux_core::lock::Lock::wait(&taimux_core::restarting::run_lock(), &|| {
+            println!("another restart run is going on: waiting for it to finish\n");
+            let _ = std::io::stdout().flush();
+        })
+    };
+    let planned = |waited: bool| {
+        let mut plan = taimux_cli::restart::plan(
+            &taimux_core::panes::agent_rows(),
+            &newver,
+            &launcher,
+            o,
+            &env,
+            &vdir,
+            &agents,
+        );
+        // Moving a session is not done by the restart it just had.
+        if waited && o.switch.is_none() {
+            let since = &|pid| taimux_core::proc::started_epoch(pid).is_some_and(|t| t >= asked_at);
+            for l in taimux_cli::restart::leave_out(&mut plan, since) {
+                println!("{}", l);
+            }
+        }
+        plan
+    };
+    let mut turn = if go { my_turn() } else { None };
+    let mut plan = planned(turn.as_ref().is_some_and(|(_, waited)| *waited));
     print!("{}", taimux_cli::restart::render(&plan));
     // A run that leaves a pane alone says why on its row too, not only here: a
     // run fired from the picker is detached, so this output goes to a log
@@ -440,6 +468,17 @@ fn restart_main(run: &RestartRun) -> i32 {
         {
             println!("nothing restarted.");
             return 0;
+        }
+        // Not held while somebody thinks about the answer. What was agreed to is
+        // the plan on screen, so one made again can only be shorter.
+        turn = my_turn();
+        if turn.as_ref().is_some_and(|(_, waited)| *waited) {
+            let agreed = std::mem::replace(&mut plan, planned(true));
+            plan.go
+                .retain(|g| agreed.go.iter().any(|a| a.pane == g.pane));
+            plan.go_bg
+                .retain(|b| agreed.go_bg.iter().any(|a| a.id == b.id));
+            print!("{}", taimux_cli::restart::render(&plan));
         }
     }
     println!();
@@ -1841,7 +1880,7 @@ fn main() {
                 0
             } else {
                 let lockfile = taimux_core::index::index_dir().join(".lock");
-                match taimux_daemon::indexer::Lock::take(&lockfile) {
+                match taimux_core::lock::Lock::take(&lockfile) {
                     None => 0, // somebody else is doing it, which is the answer
                     Some(mut lock) => {
                         let ttl = taimux_core::env::var("TAIMUX_SEARCH_TTL")
