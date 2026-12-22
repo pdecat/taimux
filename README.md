@@ -2087,8 +2087,9 @@ model of the last reply and not the effort, measured on 2.1.355: a session put a
 `max` with `/effort`, which saves nothing, came back at its model's own level. So
 the command gets the current one as `--effort`, read as [`taimux
 model`](#taimux-model) reads it, unless that is the level `settings.json` gives
-the model anyway. A `--model` the session was launched with is corrected the same
-way, so a `/model` typed since is not undone.
+the model anyway. The model is passed as `--model` when it is not the one of that
+last reply: a resume forgets a `/model` nothing has been said since, and a
+`--model` the session was launched with would undo one.
 
 ### `taimux model`
 
@@ -2147,10 +2148,16 @@ so moving many long sessions at once has a cost.
 
 What a session is on is read from its transcript, where each reply carries its
 model and effort and `/model` and `/effort` leave a line. The flags it was
-launched with outrank whatever was recorded before it started. With neither, a
-resumed session has kept its model and **not** its effort, which starts over at
-the one `modelSettings` in `settings.json` gives that model; with none there,
-`taimux model` shows `opus-5-5/?` until the next reply. An effort pinned by
+launched with outrank whatever was recorded before it started, and for a
+[background session](#restarting-a-background-session) those are its job's,
+since its worker is a spare process that was handed the job. An alias there,
+`--model opus`, means what the Claude Code release running the session takes it
+for, which differs from one to the next (2.1.353 has it as Opus 5.5, 2.1.355 as
+5.6): that binary is asked, once per release and without calling a model, and
+the answer is kept in `$XDG_RUNTIME_DIR/taimux/alias/`. With neither, a resumed
+session has kept its model and **not** its effort, which starts over at the one
+`modelSettings` in `settings.json` gives that model; with none there, `taimux
+model` shows `opus-5-5/?` until the next reply. An effort pinned by
 `CLAUDE_CODE_EFFORT_LEVEL` outranks the flag, and this does not see it.
 
 The flags stay on the session's command line, and a later `restart` or

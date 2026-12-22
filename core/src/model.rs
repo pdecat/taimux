@@ -13,9 +13,12 @@
 //!
 //! - **the transcript**: every reply carries the model and the effort it was
 //!   made with, and `/model` and `/effort` leave a record of their own;
-//! - **the argv**, which outranks anything the transcript recorded before the
-//!   process started: a session resumed on another model has not taken a turn
-//!   on it yet, and reading its last reply would move it again;
+//! - **the flags** it was started with, in its argv or, for a background session,
+//!   its job's record (`status::job_flags`), which outrank anything the
+//!   transcript recorded before the process started: a session resumed on
+//!   another model has not taken a turn on it yet, and reading its last reply
+//!   would move it again. An alias, `opus`, is whatever the release running it
+//!   says it is (see `alias`);
 //! - **the settings**, for the effort alone. A plain `--resume` brings the model
 //!   back and NOT the effort, which starts over at the model's own setting.
 
@@ -153,6 +156,9 @@ pub struct Running {
     /// The effort the settings give its model, which is the one a resume with no
     /// `--effort` comes back at.
     pub configured: Option<String>,
+    /// The model of its last reply, as `key` is spelled, which is the one a
+    /// resume with no `--model` comes back on.
+    pub replied: Option<String>,
 }
 
 impl Running {
@@ -184,6 +190,15 @@ impl Running {
 pub struct Recorded {
     pub model: Option<(String, i64)>,
     pub effort: Option<(String, i64)>,
+    /// The model of the last reply, which is not `model` once a `/model` has
+    /// been typed after it. It is the one a resume goes back to.
+    pub replied: Option<String>,
+}
+
+impl Recorded {
+    fn whole(&self) -> bool {
+        self.model.is_some() && self.effort.is_some() && self.replied.is_some()
+    }
 }
 
 /// What one transcript line says of the model and the effort.
@@ -271,9 +286,13 @@ pub fn recorded(text: &str) -> Recorded {
         let Some(at) = crate::turn::epoch_ms(&json::field(&top, "timestamp")) else {
             continue;
         };
+        // Of the records that name a model, only a reply is an assistant's.
+        if r.replied.is_none() && json::field(&top, "type") == "assistant" {
+            r.replied = model.clone();
+        }
         r.model = r.model.or(model.map(|m| (m, at)));
         r.effort = r.effort.or(effort.map(|e| (e, at)));
-        if r.model.is_some() && r.effort.is_some() {
+        if r.whole() {
             break;
         }
     }
@@ -305,6 +324,7 @@ fn recorded_in(path: &Path) -> Recorded {
             Recorded {
                 model: new.model.or(old.model),
                 effort: new.effort.or(old.effort),
+                replied: new.replied.or(old.replied),
             }
         }
         None => recorded_from_the_end(path, len),
@@ -319,7 +339,7 @@ fn recorded_from_the_end(path: &Path, len: u64) -> Recorded {
     let mut r = Recorded::default();
     for max in [crate::turn::TAIL, 1024 * 1024, crate::turn::REACH] {
         r = recorded(&crate::turn::read_tail(path, max).unwrap_or_default());
-        if (r.model.is_some() && r.effort.is_some()) || max >= len {
+        if r.whole() || max >= len {
             break;
         }
     }
@@ -360,22 +380,30 @@ fn with_flag(argv: &[String], name: &str, value: &str) -> Vec<String> {
 }
 
 /// What a session is on, from what its transcript recorded, the argv it runs
-/// and when it started. `configured` is the effort the settings give a model.
+/// and when it started. `configured` is the effort the settings give a model, and
+/// `alias` the model one without a version means to it.
 pub fn running(
     r: &Recorded,
     argv: &[String],
     started_ms: i64,
     configured: &dyn Fn(&str) -> Option<String>,
+    alias: &dyn Fn(&str) -> Option<String>,
 ) -> Option<Running> {
     let since = |x: &Option<(String, i64)>| {
         x.as_ref()
             .filter(|(_, at)| *at >= started_ms)
             .map(|(v, _)| v.clone())
     };
-    let id = since(&r.model)
+    let mut id = since(&r.model)
         .or_else(|| flag(argv, "--model").map(str::to_string))
-        .or_else(|| r.model.as_ref().map(|(v, _)| v.clone()))?;
-    // `--model opus` and no reply since: which opus is not written anywhere.
+        // Not `r.model`: a `/model` typed after the last reply went with the
+        // process it was typed into. Measured on 2.1.355.
+        .or_else(|| r.replied.clone())?;
+    // `--model opus` and no reply since: which opus is not written anywhere, and
+    // the last reply, from before, may well have been on another.
+    if key_of(&id).is_none() {
+        id = alias(&id)?;
+    }
     let key = key_of(&id)?;
     let configured = configured(&format!("claude-{}", key));
     let effort = since(&r.effort)
@@ -390,6 +418,7 @@ pub fn running(
         key,
         effort,
         configured,
+        replied: r.replied.as_deref().and_then(key_of),
     })
 }
 
@@ -425,21 +454,28 @@ pub fn models_known() -> Vec<String> {
 /// What the session running as `pid` on this transcript is on.
 pub fn of_session(transcript: &Path, pid: i32) -> Option<Running> {
     let settings = crate::conv::claude_dir().join("settings.json");
+    let flags = crate::status::job_flags(pid).unwrap_or_else(|| crate::conv::argv_of(pid));
     running(
         &recorded_in(transcript),
-        &crate::conv::argv_of(pid),
+        &flags,
         crate::proc::started_epoch(pid)?.saturating_mul(1000),
         &|id| configured(&std::fs::read_to_string(&settings).ok()?, id),
+        &|name| {
+            let exe = std::fs::read_link(format!("/proc/{}/exe", pid)).ok()?;
+            crate::alias::model_of(&exe, name)
+        },
     )
 }
 
 /// An argv that brings a session back on the model and at the effort it is on
 /// now, rather than on what it was launched with or what a resume makes of it.
 ///
-/// The model is only ever corrected: a resume brings it back by itself, so an
-/// argv that names none is left naming none, and one that does would otherwise
-/// undo a `/model` typed since. The effort is added too, because a resume drops
-/// it: a session put at max with `/effort` came back at its model's own level
+/// A resume goes back to the model of the last reply, so an argv that names none
+/// is left naming none while that is the model the session is on. After a
+/// `/model` with no reply since it is not, and the switch would be undone: two
+/// sessions put on 5.6 that way were back on 5.5 after a restart. One that names
+/// a model would undo it the same way. The effort is added because a resume
+/// always drops it: a session put at max with `/effort` came back at its model's own level
 /// after every restart. Not when the settings say the same, though, or the
 /// session would be held at that level once they no longer did.
 pub fn carry(argv: &[String], now: Option<&Running>) -> Vec<String> {
@@ -452,7 +488,11 @@ pub fn carry(argv: &[String], now: Option<&Running>) -> Vec<String> {
         Some(k) => k == now.key,
         None => now.key.starts_with(&format!("{}-", m.to_lowercase())),
     };
-    if flag(argv, "--model").is_some_and(|m| !same(m)) {
+    let resumed = match flag(argv, "--model") {
+        Some(m) => same(m),
+        None => now.replied.as_deref() == Some(now.key.as_str()),
+    };
+    if !resumed {
         out = with_flag(&out, "--model", &now.id);
     }
     if let Some(is) = &now.effort {
@@ -544,6 +584,7 @@ mod tests {
             key: key.into(),
             effort: effort.map(str::to_string),
             configured: None,
+            replied: Some(key.into()),
         }
     }
 
@@ -740,12 +781,15 @@ mod tests {
         let r = recorded(&reply("claude-opus-5-5", "high", T1));
         let argv = v(&["claude", "--model", "claude-opus-5-6", "--effort=xhigh"]);
         assert_eq!(
-            running(&r, &argv, ms(T2), &unset),
-            Some(on("opus-5-6", Some("xhigh")))
+            running(&r, &argv, ms(T2), &unset, &unset),
+            Some(Running {
+                replied: Some("opus-5-5".into()),
+                ..on("opus-5-6", Some("xhigh"))
+            })
         );
         // and a reply since the process started outranks the argv
         assert_eq!(
-            running(&r, &argv, ms(T1) - 1, &unset),
+            running(&r, &argv, ms(T1) - 1, &unset, &unset),
             Some(on("opus-5-5", Some("high")))
         );
     }
@@ -756,13 +800,13 @@ mod tests {
         let r = recorded(&reply("claude-opus-5-5", "max", T1));
         let argv = v(&["claude", "--resume", "/t.jsonl"]);
         assert_eq!(
-            running(&r, &argv, ms(T2), &unset),
+            running(&r, &argv, ms(T2), &unset, &unset),
             Some(on("opus-5-5", None))
         );
         let settings =
             r#"{"effortLevel":"low","modelSettings":{"claude-opus-5-5":{"effortLevel":"xhigh"}}}"#;
         assert_eq!(
-            running(&r, &argv, ms(T2), &|id| configured(settings, id)),
+            running(&r, &argv, ms(T2), &|id| configured(settings, id), &unset),
             Some(Running {
                 configured: Some("xhigh".into()),
                 ..on("opus-5-5", Some("xhigh"))
@@ -781,13 +825,29 @@ mod tests {
     #[test]
     fn a_session_nothing_is_known_of_is_no_answer() {
         assert_eq!(
-            running(&Recorded::default(), &v(&["claude"]), 0, &unset),
+            running(&Recorded::default(), &v(&["claude"]), 0, &unset, &unset),
             None
         );
         // an alias moves, so the last reply does not say what it means now
         let r = recorded(&reply("claude-opus-5-5", "high", T1));
         let argv = v(&["claude", "--model", "opus"]);
-        assert_eq!(running(&r, &argv, ms(T2), &unset), None);
+        assert_eq!(running(&r, &argv, ms(T2), &unset, &unset), None);
+    }
+
+    /// Found on a background session last on 5.5, whose worker was put on a
+    /// release that takes `opus` for 5.6: its row went on saying 5.5.
+    #[test]
+    fn an_alias_is_what_the_release_running_it_says() {
+        let r = recorded(&reply("claude-opus-5-5", "high", T1));
+        let flags = v(&["--name", "x", "--model", "opus"]);
+        let says = |a: &str| (a == "opus").then(|| "claude-opus-5-6[1m]".to_string());
+        let on = |start| running(&r, &flags, start, &unset, &says).unwrap();
+        assert_eq!(
+            (on(ms(T2)).key.as_str(), on(ms(T2)).effort),
+            ("opus-5-6", None)
+        );
+        // a reply since it started knows better, and nobody is asked
+        assert_eq!(on(ms(T1) - 1).key, "opus-5-5");
     }
 
     #[test]
@@ -850,6 +910,31 @@ mod tests {
         assert_eq!(carry(&argv, None), argv);
         let alias = v(&["claude", "--model", "opus"]);
         assert_eq!(carry(&alias, Some(&on("opus-5-6", None))), alias);
+    }
+
+    /// `/model` typed after the last reply: on the new one while this process
+    /// lives, on the old one after a plain resume, and named by a restart so that
+    /// it is not.
+    #[test]
+    fn a_switch_with_no_reply_since_is_carried_or_lost() {
+        let r = recorded(&format!(
+            "{}\n{}",
+            reply("claude-opus-5-5", "high", T1),
+            typed("Set model to `Opus 5.6` and saved as your default", T2)
+        ));
+        assert_eq!(r.replied.as_deref(), Some("claude-opus-5-5"));
+        let argv = v(&["claude", "--resume", "/t.jsonl"]);
+        let on = |start| running(&r, &argv, start, &unset, &unset).unwrap();
+        let live = on(ms(T1) - 1);
+        assert_eq!(live.key, "opus-5-6");
+        assert_eq!(
+            flag(&carry(&argv, Some(&live)), "--model"),
+            Some("claude-opus-5-6")
+        );
+        // resumed since, with nothing said of it
+        let after = on(ms(T2) + 1);
+        assert_eq!(after.key, "opus-5-5");
+        assert_eq!(flag(&carry(&argv, Some(&after)), "--model"), None);
     }
 
     /// The model comes back by itself and is not named. The effort does not, and

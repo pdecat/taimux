@@ -1540,6 +1540,7 @@ mod model_menu_tests {
                 key: key.into(),
                 effort: effort.map(str::to_string),
                 configured: None,
+                replied: Some(key.into()),
             }),
             title: String::new(),
             movable,

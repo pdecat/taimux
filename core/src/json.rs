@@ -156,6 +156,33 @@ pub fn objects(text: &str) -> Vec<&str> {
     out
 }
 
+/// The strings of a JSON array, in order, whatever else is in it left out. The
+/// escapes a command line can hold are undone: a quote, a backslash, a slash.
+/// Any other is left as it is written, which nothing here compares.
+pub fn strings(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut from = None;
+    walk(text, |i, b, depth, s| {
+        if depth == 1 && b == b'"' && !s {
+            from = Some(i + 1);
+        } else if let (true, Some(at)) = (s && depth == 1 && b == b'"', from) {
+            // an escaped quote is inside the string: an odd run of backslashes
+            let slashes = text.as_bytes()[at..i].iter().rev();
+            if slashes.take_while(|c| **c == b'\\').count() % 2 == 0 {
+                let raw = &text[at..i];
+                out.push(
+                    raw.replace("\\\\", "\0")
+                        .replace("\\\"", "\"")
+                        .replace("\\/", "/")
+                        .replace('\0', "\\"),
+                );
+                from = None;
+            }
+        }
+    });
+    out
+}
+
 /// The object or array a top-level key of `obj` holds, as its own text.
 ///
 /// Read with the same structure `walk` sees, so a key quoted inside some string
@@ -231,6 +258,15 @@ pub fn top_level(obj: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_strings_of_an_array_come_out_unescaped() {
+        assert_eq!(
+            strings(r#"["--name", "a \"b\", c", "d\\", 3, {"x":"no"}, "--model","opus"]"#),
+            ["--name", "a \"b\", c", "d\\", "--model", "opus"]
+        );
+        assert!(strings("[]").is_empty());
+    }
 
     #[test]
     fn an_integer_field() {

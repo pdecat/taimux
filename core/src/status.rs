@@ -444,6 +444,28 @@ fn in_flight_of(state: &str) -> Option<InFlight> {
     })
 }
 
+/// The flags the background session run by `pid` was started with, or None when
+/// it runs no background session.
+///
+/// Its own argv does not have them. Agent view's supervisor keeps a spare
+/// process waiting (`claude bg-spare --bg-spare <socket>`) and hands it the job,
+/// so the flags are in the job's record, where a respawn takes them from too.
+pub fn job_flags(pid: i32) -> Option<Vec<String>> {
+    job_flags_in(&crate::conv::claude_dir(), pid)
+}
+
+fn job_flags_in(claude: &Path, pid: i32) -> Option<Vec<String>> {
+    let f = claude.join("sessions").join(format!("{}.json", pid));
+    let f = fields(&std::fs::read_to_string(f).ok()?);
+    let job = f.job_id.filter(|_| f.kind.as_deref() == Some("bg"))?;
+    if job.is_empty() || job.contains('/') || job.starts_with('.') {
+        return None;
+    }
+    let state = claude.join("jobs").join(job).join("state.json");
+    let state = std::fs::read_to_string(state).ok()?;
+    Some(json::strings(json::member(&state, "respawnFlags")?))
+}
+
 /// How long one `claude agents --json` answers for. A file in a shape this
 /// does not know sends a pane here, and the list of background sessions no pane
 /// shows asks too: every one of them in a pass shares one run of the CLI rather
@@ -487,7 +509,7 @@ fn agents_json() -> Option<String> {
     let home = crate::env::var("HOME").unwrap_or_default();
     // `~/.local/bin` is not on the PATH of every shell a popup starts
     for exe in ["claude".to_string(), format!("{}/.local/bin/claude", home)] {
-        let Ok(mut child) = Command::new(&exe)
+        let Ok(child) = Command::new(&exe)
             .args(["agents", "--json"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -496,28 +518,7 @@ fn agents_json() -> Option<String> {
         else {
             continue;
         };
-        let mut out = child.stdout.take()?;
-        let reader = std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = std::io::Read::read_to_string(&mut out, &mut s);
-            s
-        });
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let ok = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st.success(),
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break false;
-                }
-            }
-        };
-        let text = reader.join().ok()?;
-        return ok.then_some(text);
+        return crate::proc::said(child, "", Duration::from_secs(3));
     }
     None
 }
@@ -525,6 +526,33 @@ fn agents_json() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A worker's own argv says nothing of the model it was given.
+    #[test]
+    fn a_background_session_s_flags_are_its_job_s() {
+        let dir = std::env::temp_dir().join(format!("taimux-flags-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(dir.join("sessions"));
+        let _ = std::fs::create_dir_all(dir.join("jobs/f8ec8d09"));
+        let session = |pid: i32, kind: &str| {
+            let s = format!(r#"{{"pid":{pid},"kind":"{kind}","jobId":"f8ec8d09"}}"#);
+            std::fs::write(dir.join(format!("sessions/{pid}.json")), s).unwrap();
+        };
+        session(7, "bg");
+        session(8, "interactive");
+        assert_eq!(job_flags_in(&dir, 7), None, "no record of the job");
+        std::fs::write(
+            dir.join("jobs/f8ec8d09/state.json"),
+            r#"{"intent":"say \"respawnFlags\":[\"--model\",\"haiku\"]","respawnFlags":["--name","aws: a \"b\"","--model","opus"],"state":"done"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            job_flags_in(&dir, 7).unwrap(),
+            ["--name", "aws: a \"b\"", "--model", "opus"]
+        );
+        assert_eq!(job_flags_in(&dir, 8), None, "not a worker");
+        assert_eq!(job_flags_in(&dir, 9), None, "no such session");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A file as 2.1.288 writes it, trimmed of the fields nothing reads.
     fn file(pid: i32, start: &str, status: &str, waiting: Option<&str>) -> String {

@@ -6,7 +6,10 @@
 //! the point of having a daemon.
 
 use std::fs;
+use std::io::{Read, Write};
 use std::path::Path;
+use std::process::Child;
+use std::time::{Duration, Instant};
 
 /// One process that owns its terminal: it is in the foreground process group of
 /// some tty, which is what makes it "the thing in front" of a tmux pane.
@@ -139,6 +142,36 @@ pub fn started_epoch(pid: i32) -> Option<i64> {
         .parse()
         .ok()?;
     Some(btime + ticks / 100)
+}
+
+/// What a child just started prints, given `input` to read, or None when it
+/// fails or is not done within `limit`, at which it is killed. Its output is
+/// read as it comes, or one bigger than a pipe would never finish.
+pub fn said(mut child: Child, input: &str, limit: Duration) -> Option<String> {
+    if let Some(mut to) = child.stdin.take() {
+        let _ = to.write_all(input.as_bytes());
+        // and closed, which is what tells it there is no more
+    }
+    let mut out = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    let deadline = Instant::now() + limit;
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    let text = reader.join().ok()?;
+    ok.then_some(text)
 }
 
 /// argv as one space-joined line, tabs flattened so it survives a TSV row.
