@@ -13,9 +13,13 @@ just check
 
 That is `lint` + `unit` + `test`: `cargo fmt --all --check`, clippy over the
 whole workspace with `-D warnings`, ~270 unit tests, `shellcheck` on what shell
-is left, and a 1800-line bash integration suite that drives the real binary in
-fixtures. CI runs the same commands rather than calling `just`, so the two have
-to be kept in step.
+is left, and a bash integration suite that drives the real binary in fixtures.
+CI runs the same commands rather than calling `just`, so the two have to be kept
+in step. One differs on purpose: `just test` runs the suite through
+`tests/parallel.sh`, several sections at a time, and CI runs `tests/run.sh` in
+one piece, as `just test-serial` does. A new section of `run.sh` needs nothing
+for that, unless it uses what another section set up: then the two have to land
+in the same part, which `parallel.sh` says how to do.
 
 Everything must be green before you push. If a check is wrong, change the check
 and say why in the commit.

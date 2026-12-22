@@ -12,13 +12,16 @@
 # depends on.
 #
 #   tests/run.sh        # run all tests; exits non-zero on any failure
+#   tests/parallel.sh   # the same, several sections at a time
 #
 # Two patterns recur, and both exist because a compiled implementation cannot see
 # a shell function:
 #   · a fake `tmux` on PATH, writing every command to a log;
 #   · a COPY of the binary at the path under test, so `current_exe` is that path.
 
-HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+# TAIMUX_TESTS is tests/parallel.sh saying where this is, for a part of it run
+# from somewhere else.
+HERE="${TAIMUX_TESTS:-$(cd "$(dirname "$(readlink -f "$0")")" && pwd)}"
 set +u +o pipefail   # keep the harness forgiving
 
 # Federation OFF by default: these must not shell out over ssh, and their answers
@@ -74,6 +77,10 @@ export TAIMUX_CLAUDE_STATUS=0
 # developer's real threads, synced in from every machine they own, into the
 # fixture's past list.
 export TAIMUX_ATUIN=0
+
+# The binary the terminal sections drive. Up here rather than in the first of
+# them, so that any of them can run without it.
+KBIN="$HERE/../target/release/taimux"
 
 PASS=0; FAIL=0
 ok() { PASS=$((PASS+1)); printf '  \033[32mok\033[0m   %s\n' "$1"; }
@@ -1208,7 +1215,6 @@ section "the picker's keys: driven in a real terminal, read off the screen"
 #
 # `TAIMUX_SELF` is the row source, which makes the fixture 40 numbered rows
 # rather than whatever this machine happens to be running.
-KBIN="$HERE/../target/release/taimux"
 KSOCK="taimux-keytest-$$"
 ktmux() { tmux -f /dev/null -L "$KSOCK" "$@"; }
 if [ ! -x "$KBIN" ]; then

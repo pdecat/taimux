@@ -72,11 +72,11 @@ jobs:
       # only show up on a host running dash.
       - name: shellcheck what shell is left
         run: |
-          for f in taimux.tmux scripts/install-release.sh tests/run.sh demo/demo.sh; do
+          for f in taimux.tmux scripts/install-release.sh tests/run.sh tests/parallel.sh demo/demo.sh; do
             bash -n "$f"
           done
           shellcheck -S warning taimux.tmux scripts/install-release.sh \
-            tests/run.sh demo/demo.sh
+            tests/run.sh tests/parallel.sh demo/demo.sh
 
       # Integration: the binary, in fixtures, asserted on what it produced. This
       # also replays tests/golden/rows.expected, which is the frozen bash layout

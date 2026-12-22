@@ -6,7 +6,7 @@ set shell := ["bash", "-eu", "-c"]
 # test harness and the demo. taimux itself is a Rust workspace: core/ has no
 # external dependencies, daemon/ adds the socket and the indexer, cli/ is the
 # only crate that links a terminal library, and src/ is the one binary.
-scripts := "taimux.tmux scripts/install-release.sh tests/run.sh demo/demo.sh"
+scripts := "taimux.tmux scripts/install-release.sh tests/run.sh tests/parallel.sh demo/demo.sh"
 bin := "target/release/taimux"
 
 # list available recipes
@@ -72,8 +72,12 @@ fetch-artefact:
 unit:
     cargo test --workspace --quiet
 
-# integration: the binary, in fixtures, asserted on what it produced
+# integration: the binary, in fixtures, several sections at a time
 test: build
+    bash tests/parallel.sh
+
+# the same suite in one piece, as CI runs it
+test-serial: build
     bash tests/run.sh
 
 # --all-targets so the TESTS are linted too: without it clippy never sees the
