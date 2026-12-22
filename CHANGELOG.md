@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.39.0](https://github.com/pdecat/taimux/compare/v0.38.0...v0.39.0) (2026-12-22)
+
+
+### Features
+
+* a row shows the model and effort its session is on, where there is room ([6d6a08f](https://github.com/pdecat/taimux/commit/6d6a08f9e69a092028dec6de8a8fd388f5e45ec1))
+
 ## [0.38.0](https://github.com/pdecat/taimux/compare/v0.37.0...v0.38.0) (2026-12-22)
 
 
