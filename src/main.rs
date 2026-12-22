@@ -254,6 +254,97 @@ fn handoff_main(a: &[String]) -> i32 {
     }
 }
 
+/// What `restart` and `model` were asked for: the same run, the same flags.
+struct RestartRun {
+    o: taimux_cli::restart::Opts,
+    /// `-y`: carry the plan out without asking.
+    go: bool,
+    /// Ask before carrying it out, which `-n` turns off.
+    ask: bool,
+    /// The arguments that are not flags.
+    words: Vec<String>,
+}
+
+fn restart_args(a: &[String]) -> Result<RestartRun, String> {
+    let mut r = RestartRun {
+        o: taimux_cli::restart::Opts {
+            include_busy: false,
+            include_current: false,
+            only_panes: Vec::new(),
+            force_transcript: None,
+            self_pane: std::env::var("TMUX_PANE").unwrap_or_default(),
+            switch: None,
+        },
+        go: false,
+        ask: true,
+        words: Vec::new(),
+    };
+    let mut i = 0;
+    while i < a.len() {
+        match a[i].as_str() {
+            "-y" | "--yes" => r.go = true,
+            "-n" | "--dry-run" => {
+                r.go = false;
+                r.ask = false;
+            }
+            "--include-busy" => r.o.include_busy = true,
+            "--include-current" => r.o.include_current = true,
+            "--pane" => {
+                i += 1;
+                r.o.only_panes.push(a.get(i).cloned().unwrap_or_default());
+            }
+            "--transcript" => {
+                i += 1;
+                r.o.force_transcript = a.get(i).cloned();
+            }
+            other if other.starts_with('-') => return Err(format!("unknown option {}", other)),
+            word => r.words.push(word.to_string()),
+        }
+        i += 1;
+    }
+    Ok(r)
+}
+
+/// `taimux model`: which model every claude session is on, or, given two,
+/// every session on the first restarted onto the second.
+fn model_main(a: &[String]) -> i32 {
+    use taimux_core::model::{Spec, Switch};
+    let mut run = match restart_args(a) {
+        Ok(r) => r,
+        Err(why) => {
+            eprintln!("model: {}", why);
+            return 1;
+        }
+    };
+    let (from, to) = match run.words.as_slice() {
+        [] if a.is_empty() => {
+            let env = taimux_cli::restart::Live {
+                versions_dir: taimux_cli::restart::versions_dir(),
+            };
+            print!(
+                "{}",
+                taimux_cli::restart::models(&taimux_core::panes::agent_rows(), &env)
+            );
+            return 0;
+        }
+        [from, to] => (Spec::parse(from), Spec::parse(to)),
+        _ => {
+            eprintln!(
+                "model: from which model to which? as in `taimux model O5.5/xh O5.6/xh`, or none to list them"
+            );
+            return 1;
+        }
+    };
+    match (from, to) {
+        (Ok(from), Ok(to)) => run.o.switch = Some(Switch { from, to }),
+        (Err(why), _) | (_, Err(why)) => {
+            eprintln!("model: {}", why);
+            return 1;
+        }
+    }
+    restart_main(&run)
+}
+
 /// Build the plan, print it, and carry it out if asked.
 ///
 /// The confirmation is only offered where there is a terminal to ask on: from
@@ -267,7 +358,9 @@ fn fell_short(pane: &str, line: &str) {
     taimux_core::restarting::fell_short(pane, line);
 }
 
-fn restart_main(o: &taimux_cli::restart::Opts, go: bool, ask: bool) -> i32 {
+fn restart_main(run: &RestartRun) -> i32 {
+    let RestartRun { o, go, ask, .. } = run;
+    let (go, ask) = (*go, *ask);
     let vdir = taimux_cli::restart::versions_dir();
     let launcher = taimux_cli::restart::launcher();
     let newver = match taimux_cli::restart::installed(&launcher, &vdir) {
@@ -1519,44 +1612,21 @@ fn main() {
         // it decided, and why, for every pane.
         "restart" => {
             let a: Vec<String> = std::env::args().skip(2).collect();
-            let mut o = taimux_cli::restart::Opts {
-                include_busy: false,
-                include_current: false,
-                only_panes: Vec::new(),
-                force_transcript: None,
-                self_pane: std::env::var("TMUX_PANE").unwrap_or_default(),
-            };
-            let (mut go, mut ask) = (false, true);
-            let mut i = 0;
-            let mut bad: Option<String> = None;
-            while i < a.len() {
-                match a[i].as_str() {
-                    "-y" | "--yes" => go = true,
-                    "-n" | "--dry-run" => {
-                        go = false;
-                        ask = false;
-                    }
-                    "--include-busy" => o.include_busy = true,
-                    "--include-current" => o.include_current = true,
-                    "--pane" => {
-                        i += 1;
-                        o.only_panes.push(a.get(i).cloned().unwrap_or_default());
-                    }
-                    "--transcript" => {
-                        i += 1;
-                        o.force_transcript = a.get(i).cloned();
-                    }
-                    other => bad = Some(other.to_string()),
+            let run = restart_args(&a).and_then(|r| match r.words.first() {
+                Some(w) => Err(format!("unknown option {}", w)),
+                None => Ok(r),
+            });
+            match run {
+                Ok(run) => restart_main(&run),
+                Err(why) => {
+                    eprintln!("restart: {}", why);
+                    1
                 }
-                i += 1;
-            }
-            if let Some(b) = bad {
-                eprintln!("restart: unknown option {}", b);
-                1
-            } else {
-                restart_main(&o, go, ask)
             }
         }
+        // Which model each claude session is on, and the same restart with
+        // another one on the resume.
+        "model" => model_main(&std::env::args().skip(2).collect::<Vec<_>>()),
         // One record per claude pane: whether its conversation could be
         // identified, why, and the command that would put it back. What
         // `resurrect` rewrites a save file from and what `restart` decides from.
@@ -1967,6 +2037,9 @@ fn help() -> String {
          print-cmds      which conversation each claude pane is on\n\
          restart [-n]    restart idle claude panes on their own conversation\n\
          \x20               --include-current: also panes already on the installed version\n\
+         model           which model and effort each claude session is on\n\
+         \x20               FROM TO: move every session on one to the other, as in\n\
+         \x20               O5.5/xh O5.6/xh, with restart's plan and flags\n\
          resurrect       rewrite a tmux-resurrect save to resume conversations\n\
          \n\
          index [--force] one indexing pass: transcripts, sessions, past rows\n\

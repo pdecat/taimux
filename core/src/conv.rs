@@ -1175,7 +1175,10 @@ pub fn print_cmds(rows: &str, look: &Look) -> String {
             }
         }
 
-        let cmd = match build_cmd(&argv_of(pid), &transcript, &ccwd, cwd, mode.as_deref()) {
+        let argv = crate::model::refresh(&argv_of(pid), &|| {
+            crate::model::of_session(Path::new(&transcript), pid)
+        });
+        let cmd = match build_cmd(&argv, &transcript, &ccwd, cwd, mode.as_deref()) {
             Some(c) => c,
             None => {
                 status = "unresolved";

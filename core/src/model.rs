@@ -1,0 +1,722 @@
+//! Which model a claude session is on, at which effort, and the command line
+//! that puts it on another.
+//!
+//! A session is moved by RESUMING it with `--model` and `--effort` rather than
+//! by typing `/model` and `/effort` into it. Measured on 2.1.355, against a mock
+//! API: `/model <id>` on a conversation with a warm cache opens a "Switch
+//! model?" dialog, and both commands save what they were given as the default
+//! for every new session, so moving ten sessions that way would answer ten
+//! dialogs and rewrite the user's settings. The flags do neither.
+//!
+//! Three places say what a session is on, and which one is right depends on
+//! when it was written:
+//!
+//! - **the transcript**: every reply carries the model and the effort it was
+//!   made with, and `/model` and `/effort` leave a record of their own;
+//! - **the argv**, which outranks anything the transcript recorded before the
+//!   process started: a session resumed on another model has not taken a turn
+//!   on it yet, and reading its last reply would move it again;
+//! - **the settings**, for the effort alone. A plain `--resume` brings the model
+//!   back and NOT the effort, which starts over at the model's own setting.
+
+use crate::json;
+use std::path::Path;
+
+/// The effort levels `--effort` takes, with the short forms accepted for each.
+const EFFORTS: [(&str, &[&str]); 5] = [
+    ("low", &["l"]),
+    ("medium", &["m", "med"]),
+    ("high", &["h"]),
+    ("xhigh", &["xh"]),
+    ("max", &["mx"]),
+];
+
+/// The families a single letter stands for, as in `O5.6`.
+const FAMILIES: [(&str, &str); 5] = [
+    ("o", "opus"),
+    ("s", "sonnet"),
+    ("h", "haiku"),
+    ("f", "fable"),
+    ("m", "mythos"),
+];
+
+fn effort_of(s: &str) -> Option<&'static str> {
+    let s = s.trim().to_lowercase();
+    EFFORTS
+        .iter()
+        .find(|(full, short)| *full == s || short.contains(&s.as_str()))
+        .map(|(full, _)| *full)
+}
+
+/// A model name in any of its spellings, as `opus-5-6`, with whatever followed
+/// the version: `claude-opus-5-6`, `Opus 5.6 (1M context)`, `opus-5.6`, `O5.6`
+/// and `claude-haiku-4-5-20251001` are each one model.
+///
+/// `None` when there is no version to compare: `opus` alone is whatever Claude
+/// Code makes of it that day.
+fn key_and_rest(name: &str) -> Option<(String, String)> {
+    let low = name.trim().to_lowercase().replace([' ', '.', '_'], "-");
+    // past a provider's prefix, `us.anthropic.claude-...`, when there is one
+    let low = low.rsplit_once("claude-").map_or(low.as_str(), |(_, r)| r);
+    let at = low
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .filter(|at| *at > 0)?;
+    let (family, mut rest) = low.split_at(at);
+    let family = FAMILIES
+        .iter()
+        .find(|(short, _)| *short == family)
+        .map_or(family, |(_, full)| *full);
+    let mut key = family.to_string();
+    loop {
+        let part = rest.strip_prefix('-').unwrap_or(rest);
+        let digits = part.bytes().take_while(u8::is_ascii_digit).count();
+        // a longer run is a snapshot date, not a version
+        if !(1..=2).contains(&digits) {
+            break;
+        }
+        key.push('-');
+        key.push_str(&part[..digits]);
+        rest = &part[digits..];
+    }
+    (key != family).then(|| (key, rest.to_string()))
+}
+
+/// `key_and_rest`, for a name that is only being compared.
+fn key_of(name: &str) -> Option<String> {
+    key_and_rest(name).map(|(k, _)| k)
+}
+
+/// A model and maybe an effort, as typed: `O5.5/xh`, `opus-5-5/xhigh`,
+/// `claude-opus-5-5`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spec {
+    /// What `--model` is given.
+    pub id: String,
+    /// What it is compared by.
+    pub key: String,
+    pub effort: Option<String>,
+}
+
+impl Spec {
+    pub fn parse(s: &str) -> Result<Spec, String> {
+        // A slash can belong to the name, `anthropic/claude-opus-5-6`: only
+        // what follows the model is an effort.
+        let (name, effort) = match s.rsplit_once('/') {
+            Some((m, e)) if !e.contains("claude") => {
+                let level = effort_of(e).ok_or_else(|| {
+                    format!("{:?} is not an effort: low, medium, high, xhigh or max", e)
+                })?;
+                (m, Some(level.to_string()))
+            }
+            _ => (s, None),
+        };
+        let name = name.trim();
+        let (key, rest) = key_and_rest(name)
+            .ok_or_else(|| format!("{:?} names no model version, as opus-5-6 or O5.6 do", name))?;
+        // A full id is the user's to spell and goes through as it stands.
+        // Anything shorter is completed, so it has to be understood whole.
+        let id = if name.contains("claude-") {
+            name.to_string()
+        } else {
+            match rest.trim_start_matches('-') {
+                "" => format!("claude-{}", key),
+                "[1m]" | "(1m)" | "(1m-context)" => format!("claude-{}[1m]", key),
+                other => return Err(format!("{:?} in {:?} is not understood", other, name)),
+            }
+        };
+        Ok(Spec { id, key, effort })
+    }
+
+    pub fn label(&self) -> String {
+        match &self.effort {
+            Some(e) => format!("{}/{}", self.key, e),
+            None => self.key.clone(),
+        }
+    }
+}
+
+/// What a session is on now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Running {
+    pub id: String,
+    pub key: String,
+    /// `None` when nothing says, which a session resumed without `--effort` is
+    /// until its next reply, unless the settings name one for its model.
+    pub effort: Option<String>,
+}
+
+impl Running {
+    pub fn label(&self) -> String {
+        format!("{}/{}", self.key, self.effort.as_deref().unwrap_or("?"))
+    }
+}
+
+/// The newest model and the newest effort a transcript records, each with when,
+/// in epoch milliseconds. They are looked for apart, since `/effort` moves one
+/// and leaves the other where it was.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Recorded {
+    pub model: Option<(String, i64)>,
+    pub effort: Option<(String, i64)>,
+}
+
+/// What one transcript line says of the model and the effort.
+fn said(line: &str) -> (Option<String>, Option<String>) {
+    const NOTHING: (Option<String>, Option<String>) = (None, None);
+    // Cheap, and nearly every line stops here.
+    let note = line.contains("<local-command-stdout>Set ");
+    if !note && !line.contains("\"type\":\"assistant\"") {
+        return NOTHING;
+    }
+    // Read at the top level only: a tool call's input can hold a `model` and an
+    // `effort` of its own, the Agent tool's does.
+    let top = json::top_level(line);
+    if top.contains("\"isSidechain\":true") {
+        return NOTHING; // a subagent's, which has a model of its own
+    }
+    let message = json::member(line, "message").unwrap_or_default();
+    match json::field(&top, "type").as_str() {
+        "assistant" => {
+            let model = json::field(&json::top_level(message), "model");
+            // `<synthetic>` is a line Claude Code wrote itself, an API error
+            // for one, and says nothing of either.
+            if key_of(&model).is_none() {
+                return NOTHING;
+            }
+            let effort = effort_of(&json::field(&top, "effort")).map(str::to_string);
+            (Some(model), effort)
+        }
+        "system" => said_by_command(&json::field(&top, "content")),
+        "user" => {
+            let text = json::field(&json::top_level(message), "content");
+            if !text.is_empty() {
+                return said_by_command(&text);
+            }
+            // Local commands can also ride on the prompt typed after them, a
+            // text block each. A tool's result is a block of another type.
+            let mut out = NOTHING;
+            for block in json::objects(json::member(message, "content").unwrap_or_default()) {
+                // `scan`, since the first "text" in one is the value of its type
+                if json::field(block, "type") == "text" {
+                    let (m, e) = said_by_command(&json::scan(block, "text").unwrap_or_default());
+                    out = (m.or(out.0), e.or(out.1));
+                }
+            }
+            out
+        }
+        _ => NOTHING,
+    }
+}
+
+/// What `/model` or `/effort` printed when it took: ``Set model to `Opus 5.6`
+/// and saved as...``, `Set effort level to max (this session only)...`.
+fn said_by_command(text: &str) -> (Option<String>, Option<String>) {
+    let Some(text) = text.strip_prefix("<local-command-stdout>") else {
+        return (None, None);
+    };
+    if let Some(name) = text.strip_prefix("Set model to ") {
+        // Bold, as the JSON escapes it, in the versions that print it so.
+        let name = name
+            .replace("\\u001b[1m", "")
+            .replace("\\u001b[22m", "")
+            .replace('`', "");
+        let model = key_and_rest(&name).map(|(key, rest)| {
+            let long = rest.trim_start_matches('-').starts_with("(1m");
+            format!("claude-{}{}", key, if long { "[1m]" } else { "" })
+        });
+        return (model, None);
+    }
+    let effort = text
+        .strip_prefix("Set effort level to ")
+        .and_then(|r| r.split([' ', ':', '(']).next())
+        .and_then(effort_of);
+    (None, effort.map(str::to_string))
+}
+
+/// The newest of each in some transcript text.
+pub fn recorded(text: &str) -> Recorded {
+    let mut r = Recorded::default();
+    for line in text.lines().rev() {
+        let (model, effort) = said(line);
+        if model.is_none() && effort.is_none() {
+            continue;
+        }
+        let top = json::top_level(line);
+        let Some(at) = crate::turn::epoch_ms(&json::field(&top, "timestamp")) else {
+            continue;
+        };
+        r.model = r.model.or(model.map(|m| (m, at)));
+        r.effort = r.effort.or(effort.map(|e| (e, at)));
+        if r.model.is_some() && r.effort.is_some() {
+            break;
+        }
+    }
+    r
+}
+
+/// `recorded`, from the end of a transcript, reading further back only when the
+/// end holds neither: the steps `turn::last_event_in` takes, for its reasons.
+fn recorded_in(path: &Path) -> Recorded {
+    let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let mut r = Recorded::default();
+    for max in [crate::turn::TAIL, 1024 * 1024, crate::turn::REACH] {
+        r = recorded(&crate::turn::read_tail(path, max).unwrap_or_default());
+        if (r.model.is_some() && r.effort.is_some()) || max >= len {
+            break;
+        }
+    }
+    r
+}
+
+/// The value a flag has in an argv, as `--flag value` or `--flag=value`. The
+/// last one, which is the one that counts.
+fn flag<'a>(argv: &'a [String], name: &str) -> Option<&'a str> {
+    argv.iter().enumerate().rev().find_map(|(i, a)| {
+        if a == name {
+            return argv.get(i + 1).map(String::as_str);
+        }
+        a.strip_prefix(name)?.strip_prefix('=')
+    })
+}
+
+/// An argv with a flag set to one value, whatever it said before.
+fn with_flag(argv: &[String], name: &str, value: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(argv.len() + 2);
+    let mut i = 0;
+    while i < argv.len() {
+        let a = &argv[i];
+        if a == name {
+            i += 2;
+            continue;
+        }
+        if !a.strip_prefix(name).is_some_and(|r| r.starts_with('=')) {
+            out.push(a.clone());
+        }
+        i += 1;
+    }
+    // An argv that could not be read stays one, for the caller to refuse.
+    if !out.is_empty() {
+        out.extend([name.to_string(), value.to_string()]);
+    }
+    out
+}
+
+/// What a session is on, from what its transcript recorded, the argv it runs
+/// and when it started. `configured` is the effort the settings give a model.
+pub fn running(
+    r: &Recorded,
+    argv: &[String],
+    started_ms: i64,
+    configured: &dyn Fn(&str) -> Option<String>,
+) -> Option<Running> {
+    let since = |x: &Option<(String, i64)>| {
+        x.as_ref()
+            .filter(|(_, at)| *at >= started_ms)
+            .map(|(v, _)| v.clone())
+    };
+    let id = since(&r.model)
+        .or_else(|| flag(argv, "--model").map(str::to_string))
+        .or_else(|| r.model.as_ref().map(|(v, _)| v.clone()))?;
+    // `--model opus` and no reply since: which opus is not written anywhere.
+    let key = key_of(&id)?;
+    let effort = since(&r.effort)
+        .or_else(|| {
+            flag(argv, "--effort")
+                .and_then(effort_of)
+                .map(str::to_string)
+        })
+        .or_else(|| configured(&format!("claude-{}", key)));
+    Some(Running { id, key, effort })
+}
+
+/// The effort a settings file gives a model: `modelSettings.<id>.effortLevel`.
+/// The top-level `effortLevel` is not read, since a session does not read it
+/// either: measured on 2.1.355, with only that one at xhigh Opus 5.5 started at
+/// its own medium.
+fn configured(settings: &str, id: &str) -> Option<String> {
+    let model = json::member(json::member(settings, "modelSettings")?, id)?;
+    effort_of(&json::field(&json::top_level(model), "effortLevel")).map(str::to_string)
+}
+
+/// What the session running as `pid` on this transcript is on.
+pub fn of_session(transcript: &Path, pid: i32) -> Option<Running> {
+    let settings = crate::conv::claude_dir().join("settings.json");
+    running(
+        &recorded_in(transcript),
+        &crate::conv::argv_of(pid),
+        crate::proc::started_epoch(pid)?.saturating_mul(1000),
+        &|id| configured(&std::fs::read_to_string(&settings).ok()?, id),
+    )
+}
+
+/// An argv whose `--model` and `--effort`, where it has them, say what the
+/// session is on now rather than what it was launched on.
+///
+/// An argv is replayed to put a session back, and one that names a model would
+/// otherwise undo a `/model` typed since. An argv that names neither is left
+/// alone, and `now` not asked for: a resume brings the model back by itself.
+pub fn refresh(argv: &[String], now: &dyn Fn() -> Option<Running>) -> Vec<String> {
+    let (model, effort) = (flag(argv, "--model"), flag(argv, "--effort"));
+    if model.is_none() && effort.is_none() {
+        return argv.to_vec();
+    }
+    let Some(now) = now() else {
+        return argv.to_vec();
+    };
+    let mut out = argv.to_vec();
+    // An alias stays while it can still mean the model the session is on.
+    let same = |m: &str| match key_of(m) {
+        Some(k) => k == now.key,
+        None => now.key.starts_with(&format!("{}-", m.to_lowercase())),
+    };
+    if model.is_some_and(|m| !same(m)) {
+        out = with_flag(&out, "--model", &now.id);
+    }
+    if let (Some(was), Some(is)) = (effort, &now.effort) {
+        if effort_of(was) != Some(is.as_str()) {
+            out = with_flag(&out, "--effort", is);
+        }
+    }
+    out
+}
+
+/// Every session on one model, moved to another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Switch {
+    pub from: Spec,
+    pub to: Spec,
+}
+
+/// Whether a switch is about a session.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// On the model being moved off.
+    Move,
+    /// On something else, or already where the switch would put it.
+    Leave,
+    /// On the model, at an effort nothing says, when the switch named one.
+    EffortUnknown,
+}
+
+impl Switch {
+    pub fn judge(&self, r: &Running) -> Verdict {
+        if r.key != self.from.key {
+            return Verdict::Leave;
+        }
+        if self.from.effort.is_some() {
+            if r.effort.is_none() {
+                return Verdict::EffortUnknown;
+            }
+            if r.effort != self.from.effort {
+                return Verdict::Leave;
+            }
+        }
+        if r.key == self.to.key && (self.to.effort.is_none() || self.to.effort == r.effort) {
+            return Verdict::Leave;
+        }
+        Verdict::Move
+    }
+
+    /// The effort a session comes back at: the one asked for, else the one it
+    /// is at, which has to be said because a resume does not bring it back.
+    fn effort_for<'a>(&'a self, r: &'a Running) -> Option<&'a str> {
+        self.to.effort.as_deref().or(r.effort.as_deref())
+    }
+
+    /// The argv that resumes a session on the new model.
+    pub fn argv(&self, argv: &[String], r: &Running) -> Vec<String> {
+        let out = with_flag(argv, "--model", &self.to.id);
+        match self.effort_for(r) {
+            Some(e) => with_flag(&out, "--effort", e),
+            None => out,
+        }
+    }
+
+    /// `opus-5-5/xhigh -> opus-5-6/xhigh`, for the plan.
+    pub fn label(&self, r: &Running) -> String {
+        format!(
+            "{} -> {}/{}",
+            r.label(),
+            self.to.key,
+            self.effort_for(r).unwrap_or("?")
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn on(key: &str, effort: Option<&str>) -> Running {
+        Running {
+            id: format!("claude-{}", key),
+            key: key.into(),
+            effort: effort.map(str::to_string),
+        }
+    }
+
+    // Real records, trimmed of the fields nothing here reads, in the key order
+    // 2.1.355 writes them.
+    fn reply(model: &str, effort: &str, at: &str) -> String {
+        format!(
+            r#"{{"parentUuid":"a","isSidechain":false,"message":{{"model":"{model}","id":"msg_1","type":"message","role":"assistant","content":[{{"type":"tool_use","name":"Agent","input":{{"model":"haiku","effort":"low"}}}}]}},"type":"assistant","effort":"{effort}","perTurnEffort":"{effort}","timestamp":"{at}"}}"#
+        )
+    }
+    fn typed(out: &str, at: &str) -> String {
+        format!(
+            r#"{{"isSidechain":false,"type":"user","message":{{"role":"user","content":"<local-command-stdout>{out}</local-command-stdout>"}},"timestamp":"{at}"}}"#
+        )
+    }
+    const T1: &str = "2026-12-22T07:20:51.228Z";
+    const T2: &str = "2026-12-22T07:30:00.000Z";
+    fn ms(t: &str) -> i64 {
+        crate::turn::epoch_ms(t).unwrap()
+    }
+    fn unset(_: &str) -> Option<String> {
+        None
+    }
+
+    #[test]
+    fn every_spelling_of_a_model_is_one_model() {
+        for s in [
+            "claude-opus-5-6",
+            "claude-opus-5-6[1m]",
+            "us.anthropic.claude-opus-5-6-v1:0",
+            "Opus 5.6",
+            "Opus 5.6 (1M context) (default)",
+            "opus-5.6",
+            "opus5.6",
+            "O5.6",
+        ] {
+            assert_eq!(key_of(s).as_deref(), Some("opus-5-6"), "{s}");
+        }
+        assert_eq!(
+            key_of("claude-haiku-4-5-20251001").as_deref(),
+            Some("haiku-4-5")
+        );
+        // 5 is not 5.5, and an alias has no version to compare
+        assert_eq!(key_of("claude-opus-5").as_deref(), Some("opus-5"));
+        assert_eq!(key_of("opus"), None);
+        assert_eq!(key_of("<synthetic>"), None);
+        assert_eq!(key_of(""), None);
+    }
+
+    #[test]
+    fn a_spec_is_read_as_the_status_line_or_the_api_spells_it() {
+        let s = Spec::parse("O5.6/xh").unwrap();
+        assert_eq!(
+            (s.id.as_str(), s.key.as_str()),
+            ("claude-opus-5-6", "opus-5-6")
+        );
+        assert_eq!(s.effort.as_deref(), Some("xhigh"));
+        assert_eq!(s, Spec::parse("claude-opus-5-6/xhigh").unwrap());
+        assert_eq!(Spec::parse("opus-5-6").unwrap().effort, None);
+        assert_eq!(
+            Spec::parse("O5.6[1M]/mx").unwrap().id,
+            "claude-opus-5-6[1m]"
+        );
+        // a full id is passed on as it was typed
+        let id = "anthropic/claude-opus-5-6-v1:0";
+        assert_eq!(Spec::parse(id).unwrap().id, id);
+    }
+
+    /// Every session on the model gets this string, so a typo is refused rather
+    /// than completed into an id no API answers to.
+    #[test]
+    fn a_spec_not_understood_whole_is_refused() {
+        assert!(Spec::parse("O5.6/xhh").unwrap_err().contains("xhh"));
+        assert!(Spec::parse("opus").unwrap_err().contains("version"));
+        assert!(Spec::parse("O5.6x").is_err());
+        assert!(Spec::parse("").is_err());
+        assert!(Spec::parse("/xh").is_err());
+    }
+
+    /// The reply's own, not the ones its tool call was given.
+    #[test]
+    fn a_reply_says_its_model_and_effort() {
+        let r = recorded(&reply("claude-opus-5-5", "xhigh", T1));
+        assert_eq!(r.model, Some(("claude-opus-5-5".into(), ms(T1))));
+        assert_eq!(r.effort, Some(("xhigh".into(), ms(T1))));
+    }
+
+    #[test]
+    fn a_switch_typed_since_the_last_reply_is_newer() {
+        let old = reply("claude-opus-5-5", "xhigh", T1);
+        let r = recorded(&format!(
+            "{old}\n{}",
+            typed(
+                "Set model to `Opus 5.6 (1M context)` and saved as your default for new sessions",
+                T2
+            )
+        ));
+        assert_eq!(r.model, Some(("claude-opus-5-6[1m]".into(), ms(T2))));
+        assert_eq!(r.effort, Some(("xhigh".into(), ms(T1))));
+
+        let bold = r"Set model to \u001b[1mOpus 5.6\u001b[22m and saved as your default";
+        let r = recorded(&format!("{old}\n{}", typed(bold, T2)));
+        assert_eq!(r.model, Some(("claude-opus-5-6".into(), ms(T2))));
+
+        let r = recorded(&format!(
+            "{old}\n{}",
+            typed(
+                "Set effort level to max (this session only): Maximum capability",
+                T2
+            )
+        ));
+        assert_eq!(r.model, Some(("claude-opus-5-5".into(), ms(T1))));
+        assert_eq!(r.effort, Some(("max".into(), ms(T2))));
+
+        // one that changed nothing says nothing
+        let kept = format!("{old}\n{}", typed("Kept model as `Opus 5.6`", T2));
+        assert_eq!(recorded(&kept), recorded(&old));
+    }
+
+    /// The other two shapes a local command is written in.
+    #[test]
+    fn a_switch_is_read_from_a_system_record_and_from_a_text_block() {
+        let system = format!(
+            r#"{{"isSidechain":false,"type":"system","subtype":"local_command","content":"<local-command-stdout>Set model to Opus 5.6 and saved</local-command-stdout>","timestamp":"{T2}"}}"#
+        );
+        assert_eq!(recorded(&system).model.unwrap().0, "claude-opus-5-6");
+        let block = |kind: &str, key: &str| {
+            format!(
+                r#"{{"isSidechain":false,"type":"user","message":{{"role":"user","content":[{{"type":"{kind}","{key}":"<local-command-stdout>Set model to Opus 5.6 and saved</local-command-stdout>"}}]}},"timestamp":"{T2}"}}"#
+            )
+        };
+        assert_eq!(
+            recorded(&block("text", "text")).model.unwrap().0,
+            "claude-opus-5-6"
+        );
+        // a tool that printed the same words switched nothing
+        assert_eq!(
+            recorded(&block("tool_result", "content")),
+            Recorded::default()
+        );
+    }
+
+    #[test]
+    fn a_subagent_and_a_synthetic_reply_say_nothing_of_the_session() {
+        let side = reply("claude-haiku-4-5", "low", T2)
+            .replace("\"isSidechain\":false", "\"isSidechain\":true");
+        assert_eq!(recorded(&side), Recorded::default());
+        assert_eq!(
+            recorded(&reply("<synthetic>", "low", T2)),
+            Recorded::default()
+        );
+    }
+
+    /// What makes a second run find nothing to do: a session just moved has
+    /// taken no turn on its new model, and its last reply names the old one.
+    #[test]
+    fn the_argv_outranks_a_reply_from_before_the_process() {
+        let r = recorded(&reply("claude-opus-5-5", "high", T1));
+        let argv = v(&["claude", "--model", "claude-opus-5-6", "--effort=xhigh"]);
+        assert_eq!(
+            running(&r, &argv, ms(T2), &unset),
+            Some(on("opus-5-6", Some("xhigh")))
+        );
+        // and a reply since the process started outranks the argv
+        assert_eq!(
+            running(&r, &argv, ms(T1) - 1, &unset),
+            Some(on("opus-5-5", Some("high")))
+        );
+    }
+
+    /// A plain resume brings the model back and not the effort.
+    #[test]
+    fn a_resumed_session_keeps_its_model_and_takes_the_configured_effort() {
+        let r = recorded(&reply("claude-opus-5-5", "max", T1));
+        let argv = v(&["claude", "--resume", "/t.jsonl"]);
+        assert_eq!(
+            running(&r, &argv, ms(T2), &unset),
+            Some(on("opus-5-5", None))
+        );
+        let settings =
+            r#"{"effortLevel":"low","modelSettings":{"claude-opus-5-5":{"effortLevel":"xhigh"}}}"#;
+        assert_eq!(
+            running(&r, &argv, ms(T2), &|id| configured(settings, id)),
+            Some(on("opus-5-5", Some("xhigh")))
+        );
+    }
+
+    #[test]
+    fn a_session_nothing_is_known_of_is_no_answer() {
+        assert_eq!(
+            running(&Recorded::default(), &v(&["claude"]), 0, &unset),
+            None
+        );
+        // an alias moves, so the last reply does not say what it means now
+        let r = recorded(&reply("claude-opus-5-5", "high", T1));
+        let argv = v(&["claude", "--model", "opus"]);
+        assert_eq!(running(&r, &argv, ms(T2), &unset), None);
+    }
+
+    #[test]
+    fn a_switch_takes_the_sessions_on_its_model_and_no_other() {
+        let sw = |a: &str, b: &str| Switch {
+            from: Spec::parse(a).unwrap(),
+            to: Spec::parse(b).unwrap(),
+        };
+        let s = sw("O5.5/xh", "O5.6/xh");
+        assert_eq!(s.judge(&on("opus-5-5", Some("xhigh"))), Verdict::Move);
+        assert_eq!(s.judge(&on("opus-5-5", Some("max"))), Verdict::Leave);
+        assert_eq!(s.judge(&on("opus-5-5", None)), Verdict::EffortUnknown);
+        assert_eq!(s.judge(&on("opus-5-6", Some("xhigh"))), Verdict::Leave);
+        assert_eq!(s.judge(&on("opus-5", Some("xhigh"))), Verdict::Leave);
+        // no effort named: any
+        let any = sw("O5.5", "O5.6");
+        assert_eq!(any.judge(&on("opus-5-5", None)), Verdict::Move);
+        // the effort alone, and nothing for a session already there
+        let up = sw("O5.6", "O5.6/max");
+        assert_eq!(up.judge(&on("opus-5-6", Some("xhigh"))), Verdict::Move);
+        assert_eq!(up.judge(&on("opus-5-6", Some("max"))), Verdict::Leave);
+    }
+
+    #[test]
+    fn a_moved_session_is_resumed_on_the_new_model() {
+        let sw = Switch {
+            from: Spec::parse("O5.5").unwrap(),
+            to: Spec::parse("O5.6").unwrap(),
+        };
+        let argv = v(&["claude", "--model=claude-opus-5-5", "--verbose"]);
+        // the effort it is at is said, or the resume would drop it
+        assert_eq!(
+            sw.argv(&argv, &on("opus-5-5", Some("max"))),
+            v(&[
+                "claude",
+                "--verbose",
+                "--model",
+                "claude-opus-5-6",
+                "--effort",
+                "max"
+            ])
+        );
+        assert_eq!(
+            sw.label(&on("opus-5-5", Some("max"))),
+            "opus-5-5/max -> opus-5-6/max"
+        );
+        // an argv that could not be read is not made into one that could
+        assert!(sw.argv(&[], &on("opus-5-5", None)).is_empty());
+    }
+
+    #[test]
+    fn a_replayed_argv_names_the_model_the_session_is_on() {
+        let argv = v(&["claude", "--model", "claude-opus-5-6", "--effort", "xhigh"]);
+        assert_eq!(
+            refresh(&argv, &|| Some(on("fable-5-2", Some("high")))),
+            v(&["claude", "--model", "claude-fable-5-2", "--effort", "high"])
+        );
+        // still true, unknown, or an alias that still fits: as it was
+        assert_eq!(refresh(&argv, &|| Some(on("opus-5-6", None))), argv);
+        assert_eq!(refresh(&argv, &|| None), argv);
+        let alias = v(&["claude", "--model", "opus"]);
+        assert_eq!(refresh(&alias, &|| Some(on("opus-5-6", None))), alias);
+        // and one that names neither is not even asked about
+        let plain = v(&["claude", "--resume", "/t.jsonl"]);
+        assert_eq!(refresh(&plain, &|| panic!("asked")), plain);
+    }
+}

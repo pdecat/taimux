@@ -53,7 +53,9 @@ Everything above is about *finding* a session. For Claude Code specifically,
 taimux also puts one **back**: `restart` relaunches the panes a self-update has
 left behind, on the conversation each was already having, and `resurrect` makes a
 tmux-resurrect restore bring those conversations back rather than opening new
-ones. Same pane scan, same reading of what each session is doing. See
+ones. `model` is the same restart with another model on the way back, for every
+session on a given one. Same pane scan, same reading of what each session is
+doing. See
 [Putting a Claude Code session back](#putting-a-claude-code-session-back).
 
 ## Contents
@@ -84,6 +86,7 @@ ones. Same pane scan, same reading of what each session is doing. See
   - [Only this machine](#only-this-machine)
 - [Putting a Claude Code session back](#putting-a-claude-code-session-back)
   - [`taimux restart`](#taimux-restart)
+  - [`taimux model`](#taimux-model)
   - [Restarting a background session](#restarting-a-background-session)
   - [A pane too short to read](#a-pane-too-short-to-read)
   - [`taimux resurrect`](#taimux-resurrect)
@@ -624,7 +627,7 @@ what it bound last time, so the old key keeps working until the next fresh
 server.
 
 **A plugin can bind a key, and that is all it can do.** The rest of taimux is a
-CLI: `restart`, `resurrect`, `print-cmds`, `install-hooks`, and the `list` that
+CLI: `restart`, `model`, `resurrect`, `print-cmds`, `install-hooks`, and the `list` that
 [another host's picker](#sessions-on-other-hosts) asks for over ssh. Run
 `taimux install` from the plugin checkout to get those: from a directory a
 plugin manager owns it symlinks `~/.local/bin/taimux` and leaves your tmux
@@ -2056,6 +2059,57 @@ as it stands. A session launched with `--dangerously-skip-permissions` keeps
 bypass on its `shift+tab` cycle through `--allow-dangerously-skip-permissions`,
 and starts in bypass again only if it is still in it.
 
+### `taimux model`
+
+A new model comes out and every open session stays on the one it started with.
+Claude Code changes one session at a time; this changes every session on a given
+model.
+
+```sh
+taimux model                      # which model and effort each session is on
+taimux model O5.5/xh O5.6/xh      # print the plan, then ask
+taimux model O5.5/xh O5.6/xh -n   # print the plan and stop
+taimux model O5.5 O5.6 -y         # at any effort, each keeping its own
+taimux model O5.6 O5.6/max        # the effort alone
+```
+
+A model is spelled `O5.6`, `opus-5-6` or `claude-opus-5-6`, and an effort `l`,
+`m`, `h`, `xh`, `mx` or in full. A full id is handed to `--model` as typed, which
+is what a provider with ids of its own needs. An alias such as `opus` is refused,
+since which version it means changes under it. Nothing checks that the model
+exists or that the account has it: the plan shows the id it would use.
+
+It is a [restart](#taimux-restart), so everything said there holds: the plan, the
+`Y` default, `--pane`, `--include-busy`, and every guard. A session that is busy,
+holds a draft or was active in the last 45s is left alone with its reason, and
+running the same command again later picks up only those. It takes sessions
+already on the installed version, and an outdated one comes back on that version
+too. Like a restart, it is about this machine: `ssh <host> taimux model ...` for
+another.
+
+**Why not type `/model` into each pane?** Measured on 2.1.355: on a conversation
+with a warm cache `/model <id>` opens a `Switch model?` dialog, and both it and
+`/effort` save what they are given as the default for every new session.
+`--model` and `--effort` on a resume do neither. Either way the next turn
+re-reads the whole conversation uncached, which is what that dialog warns about,
+so moving many long sessions at once has a cost.
+
+What a session is on is read from its transcript, where each reply carries its
+model and effort and `/model` and `/effort` leave a line. The flags it was
+launched with outrank whatever was recorded before it started. With neither, a
+resumed session has kept its model and **not** its effort, which starts over at
+the one `modelSettings` in `settings.json` gives that model; with none there,
+`taimux model` shows `opus-5-5/?` until the next reply. An effort pinned by
+`CLAUDE_CODE_EFFORT_LEVEL` outranks the flag, and this does not see it.
+
+The flags stay on the session's command line, so a later `restart` or
+[`resurrect`](#taimux-resurrect) replays them, and both first bring them up to
+date with what the session is on by then: a `/model` typed since is not undone.
+
+A [background session](#restarting-a-background-session) is listed and never
+moved, since `claude respawn` takes no model: `claude attach` it and type
+`/model`. So is the pane taimux runs in.
+
 ### Restarting a background session
 
 A pane showing a [background session](#in-claude-codes-own-words) is judged by
@@ -2282,7 +2336,7 @@ should imitate neither.
   `places backfill` to seed them from tmux-resurrect's saves),
   `bind` ([the bindings, in the running server only](#as-a-tmux-plugin-tpm--tpack)),
   `help`, and the
-  three that put a Claude Code session back: `restart`, `resurrect`,
+  four that put a Claude Code session back: `restart`, `model`, `resurrect`,
   `print-cmds` (see [Putting a Claude Code session back](#putting-a-claude-code-session-back)).
 - The hook lines live in `$XDG_RUNTIME_DIR/taimux/`, so they die with the boot
   rather than outliving the pids they name. `SessionEnd` removes its own. The

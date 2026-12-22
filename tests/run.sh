@@ -1996,6 +1996,73 @@ ZFAKE
 fi
 
 # ============================================================================
+section "taimux model: which model a session is on, and moving it to another"
+# ============================================================================
+# The reading and the verdicts are unit-tested (core/src/model.rs). What only an
+# end-to-end run can check is the join: a real process, whose argv and start time
+# are held against what its transcript recorded, and the settings that say which
+# effort a plain resume came back at. Same rig as the zoomed read above.
+MOBIN="$HERE/../target/release/taimux"
+MOSOCK="taimux-modeltest-$$"
+motmux() { tmux -f /dev/null -L "$MOSOCK" "$@"; }
+if [ ! -x "$MOBIN" ]; then
+  skip "taimux model (no taimux built; run just build)"
+elif ! command -v tmux >/dev/null 2>&1; then
+  skip "taimux model (no tmux here to host a pty)"
+else
+  MOH="$TMP/model"; mkdir -p "$MOH"; MOH="$(cd "$MOH" && pwd -P)"
+  MOVD="$MOH/.local/share/claude/versions"
+  MOTR="$MOH/.claude/projects/-w/aaaa1111-0000-4000-8000-000000000000.jsonl"
+  mkdir -p "$MOVD/2.1.300" "$MOH/.local/bin" "$MOH/run" "$MOH/ft" "$(dirname "$MOTR")"
+  cp "$(command -v bash)" "$MOVD/2.1.300/claude"
+  ln -sf "$MOVD/2.1.300/claude" "$MOH/.local/bin/claude"
+  # Its last reply was at max, and the process is newer than it: a resume brings
+  # the model back and not the effort, which is then the one configured.
+  printf '%s\n' '{"isSidechain":false,"message":{"model":"claude-opus-5-5","role":"assistant","content":[{"type":"text","text":"done"}]},"type":"assistant","effort":"max","timestamp":"2026-01-02T03:04:05.000Z"}' > "$MOTR"
+  printf '%s\n' '{"modelSettings":{"claude-opus-5-5":{"effortLevel":"xhigh"}}}' > "$MOH/.claude/settings.json"
+  motmux new-session -d -x 80 -y 24 "exec '$MOVD/2.1.300/claude' -c 'read -r _' --resume '$MOTR'" 2>/dev/null
+  MOTTY=""; mon=0
+  while [ "$mon" -lt 40 ]; do
+    MOTTY="$(motmux display -p '#{pane_tty}' 2>/dev/null)"
+    case "$(motmux display -p '#{pane_current_command}' 2>/dev/null)" in
+      claude) break ;;
+    esac
+    mon=$((mon+1)); sleep 0.05
+  done
+  cat > "$MOH/ft/tmux" <<'MOFAKE'
+#!/usr/bin/env bash
+[ "$1" = -u ] && shift
+printf '%s\n' "$*" >> "$TMUXLOG"
+case "$*" in
+  *"#{pane_tty}"*) printf '%s\t%%01\tm:1.1\t%s\tclaude\tproj: on a model\n' "$MOTTY" "$MOCWD" ;;
+esac
+[ "$1" = capture-pane ] && printf '%s\n' "some output" "❯ "
+exit 0
+MOFAKE
+  chmod +x "$MOH/ft/tmux"
+  MOLOG="$TMP/model-tmux.log"; : > "$MOLOG"
+  morun() {
+    PATH="$MOH/ft:$PATH" TMUXLOG="$MOLOG" MOTTY="$MOTTY" MOCWD="$TMP" HOME="$MOH" \
+      XDG_RUNTIME_DIR="$MOH/run" TAIMUX_REMOTE=0 "$MOBIN" model "$@" 2>&1
+  }
+
+  has "a session's model and effort are listed"  "$(morun)" "opus-5-5/xhigh"
+  MOOUT="$(morun O5.5/xh O5.6/max -n)"
+  has "it is planned for the other model"        "$MOOUT" "opus-5-5/xhigh -> opus-5-6/max"
+  has "…resumed with both flags"                 "$MOOUT" "--model claude-opus-5-6 --effort max"
+  has "…on its own conversation"                 "$MOOUT" "--resume $MOTR"
+  has "a session on another model is left out"   "$(morun O5.5/max O5.6 -n)" "nothing to restart."
+  MOOUT="$(morun O5.5/xh O5.6/xhh -y)"; r=$?
+  eq  "a misspelt effort is refused"             "1" "$r"
+  has "…and says which word it was"              "$MOOUT" "xhh"
+  morun O5.5/xh -y >/dev/null; r=$?
+  eq  "one model alone is refused"               "1" "$r"
+  eq  "nothing was typed into the pane"          "0" "$(grep -c 'send-keys' "$MOLOG")"
+
+  motmux kill-server 2>/dev/null
+fi
+
+# ============================================================================
 section "a session's own status: what Claude Code says outranks the hook line"
 # ============================================================================
 # Every claude process keeps sessions/<pid>.json about itself, and a row asks it

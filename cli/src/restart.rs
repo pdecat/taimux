@@ -31,6 +31,12 @@
 //! respawn-pane` runs the resume command in it: the pane comes back the way it
 //! was opened, with the new claude as its own process. See `Kept`.
 //!
+//! **Moving sessions to another model** (`taimux model FROM TO`) is this same
+//! restart, with `--model` and `--effort` on the resume: see `model` for why it
+//! is not a `/model` typed into the pane. It asks one more question of a pane,
+//! which model its session is on, and it lifts the version guard, since the
+//! model is the reason for it.
+//!
 //! A pane showing a **background session** goes through the same guards, read
 //! off the session it shows, with its worker's version standing in for the
 //! pane's and its job id for the conversation, and is put back differently:
@@ -40,6 +46,7 @@
 
 use std::collections::HashMap;
 
+use taimux_core::model::{self, Running, Switch, Verdict};
 use taimux_core::proc::command_shell;
 use taimux_core::{conv, state, tmux};
 
@@ -369,6 +376,9 @@ pub struct Opts {
     pub only_panes: Vec<String>,
     pub force_transcript: Option<String>,
     pub self_pane: String,
+    /// Restart the sessions on one model, whatever their version, and bring
+    /// them back on another.
+    pub switch: Option<Switch>,
 }
 
 /// Everything the plan needs from the outside, so it can be built against
@@ -417,6 +427,11 @@ pub trait Env {
     fn argv_of(&self, pid: i32) -> Vec<String>;
     fn resolve(&self, pane: &str, cwd: &str, title: &str, pid: i32) -> Result<String, String>;
     fn read_transcript(&self, path: &str) -> Option<String>;
+    /// The model the session running as `pid` on this transcript is on. `None`
+    /// by default, and for every fixture that predates it.
+    fn running(&self, _transcript: &str, _pid: i32) -> Option<Running> {
+        None
+    }
     fn now(&self) -> i64;
 }
 
@@ -473,6 +488,24 @@ fn settled(screen: &str, transcript: Option<&str>, o: &Opts, e: &dyn Env) -> Res
         Some(text) => transcript_is_settled(&text, e.now()),
         None => Ok(()),
     }
+}
+
+/// The transcript a pane's session is on, and how that was found.
+fn transcript_of(
+    o: &Opts,
+    e: &dyn Env,
+    pane: &str,
+    ccwd: &str,
+    title: &str,
+    pid: i32,
+) -> Result<(String, String), String> {
+    if let Some(t) = &o.force_transcript {
+        return Ok((t.clone(), "--transcript, given".to_string()));
+    }
+    // resolve() hands back "<path>\t<why>"
+    let t = e.resolve(pane, ccwd, title, pid)?;
+    let (path, why) = t.split_once('\t').unwrap_or((t.as_str(), ""));
+    Ok((path.to_string(), why.to_string()))
 }
 
 /// Decide what to restart, and say why for everything else.
@@ -558,7 +591,64 @@ pub fn plan(
             None => ver,
         };
 
-        if ver == newver && !o.include_current {
+        let ccwd = e.cwd_of(pid).unwrap_or_else(|| cwd.to_string());
+        // The model a switch moves this session off, or `None` with no switch.
+        // Asked before any guard, so that the sessions left alone for a reason
+        // are the ones the switch was about, not every busy pane there is.
+        let mut found = None;
+        let mut moving = None;
+        if let Some(sw) = &o.switch {
+            let path = match &away {
+                Some(a) => a.transcript.clone().unwrap_or_default(),
+                None => match transcript_of(o, e, id, &ccwd, title, pid) {
+                    Ok(t) => found.insert(t).0.clone(),
+                    Err(why) => {
+                        p.skipped
+                            .push(format!("{} {}  {}, unresolved: {}", id, tgt, ver, why));
+                        p.unresolved = true;
+                        continue;
+                    }
+                },
+            };
+            let on = e.running(&path, away.as_ref().map_or(pid, |a| a.pid));
+            match moves(sw, on.as_ref()) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if let (true, Some(r)) = (named(id), &on) {
+                        p.skipped.push(format!(
+                            "{} {}  on {}, not {}",
+                            id,
+                            tgt,
+                            r.label(),
+                            sw.from.label()
+                        ));
+                    }
+                    continue;
+                }
+                Err(why) => {
+                    p.skipped.push(format!("{} {}  {}", id, tgt, why));
+                    continue;
+                }
+            }
+            let label = on.as_ref().map(Running::label).unwrap_or_default();
+            if let Some(a) = &away {
+                p.skipped.push(format!(
+                    "{} {}  on {}, shows background session {}: {}",
+                    id, tgt, label, a.id, NO_BG_MODEL
+                ));
+                continue;
+            }
+            if id == o.self_pane {
+                p.skipped.push(format!(
+                    "{} {}  on {}, this pane: type /model in it (killing it would kill taimux)",
+                    id, tgt, label
+                ));
+                continue;
+            }
+            moving = on;
+        }
+
+        if ver == newver && !o.include_current && o.switch.is_none() {
             // nothing to gain from interrupting it, as far as the version goes
             if named(id) {
                 p.skipped.push(format!(
@@ -679,22 +769,18 @@ pub fn plan(
             continue;
         }
 
-        let ccwd = e.cwd_of(pid).unwrap_or_else(|| cwd.to_string());
-        let (transcript, via) = match &o.force_transcript {
-            Some(t) => (t.clone(), "--transcript, given".to_string()),
-            None => match e.resolve(id, &ccwd, title, pid) {
-                Ok(t) => {
-                    // resolve() hands back "<path>\t<why>"
-                    let (path, why) = t.split_once('\t').unwrap_or((t.as_str(), ""));
-                    (path.to_string(), why.to_string())
-                }
-                Err(why) => {
-                    p.skipped
-                        .push(format!("{} {}  {}, unresolved: {}", id, tgt, ver, why));
-                    p.unresolved = true;
-                    continue;
-                }
-            },
+        let looked = match found {
+            Some(t) => Ok(t),
+            None => transcript_of(o, e, id, &ccwd, title, pid),
+        };
+        let (transcript, via) = match looked {
+            Ok(t) => t,
+            Err(why) => {
+                p.skipped
+                    .push(format!("{} {}  {}, unresolved: {}", id, tgt, ver, why));
+                p.unresolved = true;
+                continue;
+            }
         };
 
         if let Err(why) = settled(&screen, Some(&transcript), o, e) {
@@ -715,8 +801,26 @@ pub fn plan(
         // The mode it is in now, which a plain resume would not bring back: the
         // footer of the screen read above, else the mode of its last turn.
         let mode = conv::current_mode(&screen, e.hook_mode(id, pid).as_deref());
-        let Some(cmd) = conv::build_cmd(&e.argv_of(pid), &transcript, &ccwd, cwd, mode.as_deref())
-        else {
+        let argv = e.argv_of(pid);
+        let (argv, versions) = match (&o.switch, &moving) {
+            (Some(sw), Some(r)) => (
+                sw.argv(&argv, r),
+                if ver == newver {
+                    format!("{}, {}", sw.label(r), ver)
+                } else {
+                    format!("{}, {} -> {}", sw.label(r), ver, newver)
+                },
+            ),
+            _ => (
+                model::refresh(&argv, &|| e.running(&transcript, pid)),
+                if ver == newver {
+                    format!("{}, already current", ver)
+                } else {
+                    format!("{} -> {}", ver, newver)
+                },
+            ),
+        };
+        let Some(cmd) = conv::build_cmd(&argv, &transcript, &ccwd, cwd, mode.as_deref()) else {
             p.skipped
                 .push(format!("{} {}  {}, could not read its argv", id, tgt, ver));
             continue;
@@ -729,24 +833,7 @@ pub fn plan(
             title: title.to_string(),
             cwd: ccwd.clone(),
             transcript: transcript.clone(),
-            via: if ver == newver {
-                format!(
-                    "{}, already current, {}, {}{}",
-                    ver,
-                    via,
-                    st.as_str(),
-                    respawned
-                )
-            } else {
-                format!(
-                    "{} -> {}, {}, {}{}",
-                    ver,
-                    newver,
-                    via,
-                    st.as_str(),
-                    respawned
-                )
-            },
+            via: format!("{}, {}, {}{}", versions, via, st.as_str(), respawned),
             respawn: None,
             no_shell,
         });
@@ -775,6 +862,20 @@ pub fn plan(
                 continue;
             }
             matched.push(b.pid);
+            if let Some(sw) = &o.switch {
+                let on = e.running(b.transcript.as_deref().unwrap_or_default(), b.pid);
+                match (moves(sw, on.as_ref()), &on) {
+                    (Ok(true), Some(r)) => p.skipped.push(format!(
+                        "{} background  on {}: {}",
+                        b.id,
+                        r.label(),
+                        NO_BG_MODEL
+                    )),
+                    (Err(why), _) => p.skipped.push(format!("{} background  {}", b.id, why)),
+                    _ => {}
+                }
+                continue;
+            }
             let ver = b.version.clone().unwrap_or_else(|| "?".into());
             if ver == newver {
                 continue;
@@ -791,6 +892,11 @@ pub fn plan(
                     .push(format!("{} background  {}, {}", b.id, ver, why)),
             }
         }
+    }
+
+    // Which version a process with no pane runs is no part of a switch.
+    if o.switch.is_some() {
+        return p;
     }
 
     // Stale claude processes that are not a pane's foreground job. Reported,
@@ -814,6 +920,64 @@ pub fn plan(
         ));
     }
     p
+}
+
+/// Why a background session is not moved to another model: `claude respawn`
+/// (2.1.355) takes an id and nothing else.
+const NO_BG_MODEL: &str = "claude respawn takes no model, claude attach it and type /model";
+
+/// Whether a switch moves a session, or why that cannot be told.
+fn moves(sw: &Switch, on: Option<&Running>) -> Result<bool, String> {
+    let Some(r) = on else {
+        return Err("nothing says which model it is on before its next reply".into());
+    };
+    match sw.judge(r) {
+        Verdict::Move => Ok(true),
+        Verdict::Leave => Ok(false),
+        Verdict::EffortUnknown => Err(format!(
+            "on {}, at an effort nothing says before its next reply: name {} alone to take any",
+            r.key, sw.from.key
+        )),
+    }
+}
+
+/// Every claude session here and the model it is on, for `taimux model` with
+/// nothing to switch: which is also what to type to switch it.
+pub fn models(rows: &str, e: &dyn Env) -> String {
+    let line = |id: &str, at: &str, on: Result<Running, String>, title: &str| {
+        let on = on.map_or_else(|why| format!("? ({})", why), |r| r.label());
+        format!("{:<5} {:<14} {:<18} {}\n", id, at, on, title)
+    };
+    let unsaid = || "no reply yet".to_string();
+    let mut out = String::new();
+    let mut shown = Vec::new();
+    for f in rows.lines().map(|l| l.split('\t').collect::<Vec<_>>()) {
+        if f.len() < 7 || f[3] != "claude" {
+            continue;
+        }
+        let pid: i32 = f[4].parse().unwrap_or(0);
+        let on = if pid == 0 {
+            Err("no session process found".to_string())
+        } else if let Some(a) = e.elsewhere(f[0], pid) {
+            shown.push(a.pid);
+            e.running(a.transcript.as_deref().unwrap_or_default(), a.pid)
+                .ok_or_else(unsaid)
+        } else {
+            let ccwd = e.cwd_of(pid).unwrap_or_else(|| f[2].to_string());
+            e.resolve(f[0], &ccwd, f[6], pid).and_then(|t| {
+                let path = t.split_once('\t').map_or(t.as_str(), |(p, _)| p);
+                e.running(path, pid).ok_or_else(unsaid)
+            })
+        };
+        out.push_str(&line(f[0], f[1], on, f[6]));
+    }
+    for b in e.background() {
+        if !shown.contains(&b.pid) {
+            let on = e.running(b.transcript.as_deref().unwrap_or_default(), b.pid);
+            out.push_str(&line(&b.id, "background", on.ok_or_else(unsaid), &b.name));
+        }
+    }
+    out
 }
 
 /// Whether a background session no pane shows can be respawned, with the
@@ -1428,6 +1592,9 @@ impl Env for Live {
     fn read_transcript(&self, path: &str) -> Option<String> {
         std::fs::read_to_string(path).ok()
     }
+    fn running(&self, transcript: &str, pid: i32) -> Option<Running> {
+        model::of_session(std::path::Path::new(transcript), pid)
+    }
     fn now(&self) -> i64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1940,6 +2107,8 @@ mod plan_tests {
         bgs: Vec<BgSession>,
         /// pane -> its own process, `#{pane_pid}`, and that process's argv
         pane_procs: HashMap<String, (i32, Vec<String>)>,
+        /// pid -> the model its session is on
+        models: HashMap<i32, Running>,
         transcript: String,
         now: i64,
     }
@@ -1996,6 +2165,9 @@ mod plan_tests {
         fn read_transcript(&self, _path: &str) -> Option<String> {
             Some(self.transcript.clone())
         }
+        fn running(&self, _transcript: &str, pid: i32) -> Option<Running> {
+            self.models.get(&pid).cloned()
+        }
         fn now(&self) -> i64 {
             self.now
         }
@@ -2023,6 +2195,7 @@ mod plan_tests {
             away: HashMap::new(),
             bgs: Vec::new(),
             pane_procs: HashMap::new(),
+            models: HashMap::new(),
             transcript: r#"{"type":"user","timestamp":"2020-01-01T00:00:00Z"}"#.to_string(),
             now: 1788312225,
         }
@@ -2035,6 +2208,7 @@ mod plan_tests {
             only_panes: Vec::new(),
             force_transcript: None,
             self_pane: String::new(),
+            switch: None,
         }
     }
 
@@ -2055,6 +2229,126 @@ mod plan_tests {
         assert_eq!(p.go[0].cmd, "command claude --resume /t/a.jsonl");
         assert_eq!(p.go[0].via, "2.1.100 -> 2.1.258, pane map, idle");
         assert!(p.skipped.is_empty());
+    }
+
+    fn on(key: &str, effort: Option<&str>) -> Running {
+        Running {
+            id: format!("claude-{}", key),
+            key: key.into(),
+            effort: effort.map(str::to_string),
+        }
+    }
+
+    fn switching(from: &str, to: &str) -> Opts {
+        Opts {
+            switch: Some(Switch {
+                from: model::Spec::parse(from).unwrap(),
+                to: model::Spec::parse(to).unwrap(),
+            }),
+            ..opts()
+        }
+    }
+
+    /// The model is what picks a session, not its version: the pane already on
+    /// the installed one goes, and the outdated one on another model stays.
+    #[test]
+    fn a_switch_moves_the_sessions_on_its_model() {
+        let mut e = fake();
+        e.models.insert(11, on("fable-5-2", Some("xhigh")));
+        e.models.insert(22, on("opus-5-5", Some("xhigh")));
+        e.resolved
+            .insert("%2".into(), Ok("/t/b.jsonl\tpane map".into()));
+        let p = plan_of(&e, &switching("O5.5/xh", "O5.6/xh"));
+        assert_eq!(p.go.len(), 1, "{:?}", p.skipped);
+        assert_eq!(p.go[0].pane, "%2");
+        assert_eq!(
+            p.go[0].cmd,
+            "command claude --model claude-opus-5-6 --effort xhigh --resume /t/b.jsonl"
+        );
+        assert_eq!(
+            p.go[0].via,
+            "opus-5-5/xhigh -> opus-5-6/xhigh, 2.1.258, pane map, idle"
+        );
+        assert!(p.skipped.is_empty(), "{:?}", p.skipped);
+
+        // an outdated one comes back on the installed version too, and says so
+        let p = plan_of(&e, &switching("F5.2", "O5.6"));
+        assert_eq!(
+            p.go[0].via,
+            "fable-5-2/xhigh -> opus-5-6/xhigh, 2.1.100 -> 2.1.258, pane map, idle"
+        );
+    }
+
+    /// Everything that keeps a session from being restarted keeps it from being
+    /// moved, and only the sessions the switch is about are named.
+    #[test]
+    fn a_switch_goes_through_the_guards() {
+        let mut e = fake();
+        e.models.insert(11, on("opus-5-5", Some("xhigh")));
+        e.models.insert(22, on("fable-5-2", Some("xhigh")));
+        e.resolved
+            .insert("%2".into(), Ok("/t/b.jsonl\tpane map".into()));
+        e.screens
+            .insert("%1".into(), "some output\n❯ half a thought\n".into());
+        e.screens
+            .insert("%2".into(), "some output\n❯ half a thought\n".into());
+        let o = switching("O5.5/xh", "O5.6/xh");
+        let p = plan_of(&e, &o);
+        assert!(p.go.is_empty());
+        assert_eq!(p.skipped.len(), 1, "{:?}", p.skipped);
+        assert!(p.skipped[0].contains("unsent text"), "{:?}", p.skipped);
+
+        let mut e = fake();
+        e.models.insert(11, on("opus-5-5", Some("xhigh")));
+        e.resolved
+            .insert("%2".into(), Ok("/t/b.jsonl\tpane map".into()));
+        let p = plan_of(
+            &e,
+            &Opts {
+                self_pane: "%1".into(),
+                ..o
+            },
+        );
+        assert!(p.go.is_empty());
+        assert!(p.skipped[0].contains("this pane"), "{:?}", p.skipped);
+        // %2 says nothing of its model, which is a reason and not a guess
+        assert!(p.skipped[1].contains("which model"), "{:?}", p.skipped);
+    }
+
+    /// `claude respawn` takes no model, so neither kind of background session
+    /// is moved, and each says so rather than being passed over.
+    #[test]
+    fn a_switch_names_the_background_sessions_it_cannot_move() {
+        let mut e = fake();
+        e.away.insert(
+            11,
+            ("aaaa1111".into(), "2.1.258".into(), Some("/t/a".into())),
+        );
+        e.models.insert(1011, on("opus-5-5", Some("xhigh")));
+        e.models.insert(22, on("opus-5-6", Some("xhigh")));
+        e.models.insert(77, on("opus-5-5", Some("xhigh")));
+        e.resolved
+            .insert("%2".into(), Ok("/t/b.jsonl\tpane map".into()));
+        e.bgs.push(BgSession {
+            id: "bbbb2222".into(),
+            pid: 77,
+            version: Some("2.1.258".into()),
+            name: "in the background".into(),
+            state: Some(state::State::Idle),
+            transcript: Some("/t/c".into()),
+            in_flight: None,
+        });
+        let p = plan_of(&e, &switching("O5.5/xh", "O5.6/xh"));
+        assert!(p.go.is_empty() && p.go_bg.is_empty());
+        assert_eq!(p.skipped.len(), 2, "{:?}", p.skipped);
+        assert!(p.skipped[0].contains("background session aaaa1111"));
+        assert!(p.skipped[1].starts_with("bbbb2222 background"));
+        assert!(p.skipped.iter().all(|s| s.contains("takes no model")));
+
+        let list = models(ROWS, &e);
+        assert_eq!(list.lines().count(), 3, "{list}");
+        assert!(list.contains("%2    w:2.1          opus-5-6/xhigh     proj: the current one"));
+        assert!(list.contains("bbbb2222 background"), "{list}");
     }
 
     /// A session comes back in the mode it is in, not the one it was launched

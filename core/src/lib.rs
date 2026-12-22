@@ -17,6 +17,7 @@ pub mod hook;
 pub mod index;
 pub mod json;
 pub mod log;
+pub mod model;
 pub mod panes;
 pub mod paths;
 pub mod place;
