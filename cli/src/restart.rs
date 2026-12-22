@@ -812,7 +812,7 @@ pub fn plan(
                 },
             ),
             _ => (
-                model::refresh(&argv, &|| e.running(&transcript, pid)),
+                model::carry(&argv, e.running(&transcript, pid).as_ref()),
                 if ver == newver {
                     format!("{}, already current", ver)
                 } else {
@@ -2236,7 +2236,20 @@ mod plan_tests {
             id: format!("claude-{}", key),
             key: key.into(),
             effort: effort.map(str::to_string),
+            configured: None,
         }
+    }
+
+    /// An effort set for the session alone, `/effort max`, is not something a
+    /// resume brings back, so the restart says it.
+    #[test]
+    fn a_session_comes_back_at_the_effort_it_is_at() {
+        let mut e = fake();
+        e.models.insert(11, on("opus-5-6", Some("max")));
+        assert_eq!(
+            plan_of(&e, &opts()).go[0].cmd,
+            "command claude --effort max --resume /t/a.jsonl"
+        );
     }
 
     fn switching(from: &str, to: &str) -> Opts {

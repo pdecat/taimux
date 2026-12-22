@@ -2059,6 +2059,14 @@ as it stands. A session launched with `--dangerously-skip-permissions` keeps
 bypass on its `shift+tab` cycle through `--allow-dangerously-skip-permissions`,
 and starts in bypass again only if it is still in it.
 
+It comes back at the **effort it is at** too. A plain `--resume` brings back the
+model of the last reply and not the effort, measured on 2.1.355: a session put at
+`max` with `/effort`, which saves nothing, came back at its model's own level. So
+the command gets the current one as `--effort`, read as [`taimux
+model`](#taimux-model) reads it, unless that is the level `settings.json` gives
+the model anyway. A `--model` the session was launched with is corrected the same
+way, so a `/model` typed since is not undone.
+
 ### `taimux model`
 
 A new model comes out and every open session stays on the one it started with.
@@ -2102,9 +2110,9 @@ the one `modelSettings` in `settings.json` gives that model; with none there,
 `taimux model` shows `opus-5-5/?` until the next reply. An effort pinned by
 `CLAUDE_CODE_EFFORT_LEVEL` outranks the flag, and this does not see it.
 
-The flags stay on the session's command line, so a later `restart` or
-[`resurrect`](#taimux-resurrect) replays them, and both first bring them up to
-date with what the session is on by then: a `/model` typed since is not undone.
+The flags stay on the session's command line, and a later `restart` or
+[`resurrect`](#taimux-resurrect) brings them up to date with what the session is
+on by then before replaying them.
 
 A [background session](#restarting-a-background-session) is listed and never
 moved, since `claude respawn` takes no model: `claude attach` it and type

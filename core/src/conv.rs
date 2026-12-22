@@ -1175,9 +1175,8 @@ pub fn print_cmds(rows: &str, look: &Look) -> String {
             }
         }
 
-        let argv = crate::model::refresh(&argv_of(pid), &|| {
-            crate::model::of_session(Path::new(&transcript), pid)
-        });
+        let on = crate::model::of_session(Path::new(&transcript), pid);
+        let argv = crate::model::carry(&argv_of(pid), on.as_ref());
         let cmd = match build_cmd(&argv, &transcript, &ccwd, cwd, mode.as_deref()) {
             Some(c) => c,
             None => {
