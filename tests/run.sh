@@ -1453,14 +1453,13 @@ else
   pstart ""
   pexpect "the past list opens newest first"   "trial,restart,apple,cherry"
   has   "…by date, as every picker opens"   "$(pscreen | sed -n '1p')" "by date"
-  has   "…and the header says it is on, as f4" "$(pscreen | sed -n '3p')" "f4: sort by date (on)"
+  has   "…and the header offers the switch, as f4" "$(pscreen | sed -n '3p')" "f4 date"
   ptmux send-keys 'tart' 2>/dev/null
   pexpect "a query keeps the rows that say it newest first, the loose one last" \
           "restart,cherry,trial"
   ptmux send-keys C-s 2>/dev/null
   pexpect "ctrl-s ranks them best match first" "cherry,restart,trial"
   hasnt "…the border stops saying by date"  "$(pscreen | sed -n '1p')" "by date"
-  hasnt "…and so does the header"           "$(pscreen | sed -n '3p')" "sort by date (on)"
   has   "…with the cursor still on its conversation" "$(pscreen | grep '▶')" "restart the ledger"
   ptmux send-keys C-s 2>/dev/null
   pexpect "a second press puts them back by date" "restart,cherry,trial"
@@ -1468,15 +1467,14 @@ else
   # On to a live list, which sorts by date too, and the switch is still on.
   ptmux send-keys Tab 2>/dev/null
   n=0; while [ "$n" -lt 60 ] && pscreen | sed -n '1p' | grep -q 'past sessions'; do n=$((n+1)); sleep 0.05; done
-  has   "a live list is still by date"      "$(pscreen | sed -n '3p')" "sort by date (on)"
+  has   "a live list is still by date"      "$(pscreen | sed -n '1p')" "by date"
   pstop
 
   # The opt-out: the same picker opens best match first, with the key still bound.
   pstart "TAIMUX_BY_DATE=0"
   pexpect "TAIMUX_BY_DATE=0: the past list still arrives newest first" "trial,restart,apple,cherry"
   hasnt "…but not by date"                  "$(pscreen | sed -n '1p')" "by date"
-  has   "…and f4 is still offered"          "$(pscreen | sed -n '3p')" "f4: sort by date"
-  hasnt "…switched off"                     "$(pscreen | sed -n '3p')" "sort by date (on)"
+  has   "…and f4 is still offered"          "$(pscreen | sed -n '3p')" "f4 date"
   ptmux send-keys 'tart' 2>/dev/null
   pexpect "…so a query ranks the word start first" "cherry,restart,trial"
   ptmux send-keys C-s 2>/dev/null
@@ -1535,12 +1533,11 @@ IFEED
   iexpect "the picker opens on every session by the last message, the one that cannot say last" \
           "elder,banana,date,apple,cherry"
   has   "…the border says so"               "$(iscreen | sed -n '1p')" "by date"
-  has   "…and the header offers it, as f4"  "$(iscreen | sed -n '3p')" "f4: sort by date (on)"
+  has   "…and the header offers it, as f4"  "$(iscreen | sed -n '3p')" "f4 date"
   # Waiting, working, then idle.
   itmux send-keys Tab Tab Tab 2>/dev/null
   iexpect "the idle list keeps the order through Tab" "banana,date,apple,cherry"
   has   "…and says so"                      "$(iscreen | sed -n '1p')" "by date"
-  has   "…as does the header"               "$(iscreen | sed -n '3p')" "sort by date (on)"
   itmux send-keys C-s 2>/dev/null
   iexpect "ctrl-s puts tmux order back" "apple,banana,cherry,date"
   hasnt "…and the border stops saying so"   "$(iscreen | sed -n '1p')" "by date"

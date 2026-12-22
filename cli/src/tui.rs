@@ -694,55 +694,53 @@ fn chord_of(code: KeyCode) -> Option<char> {
 /// It names the function keys rather than the chords they alias (see
 /// `chord_of`): they are what a phone can press, and each is shorter, so more of
 /// the line fits in a narrow popup. In key order, so the line reads like the
-/// key bar it is there for.
-fn header(
-    script: bool,
-    ended: bool,
-    search_key: bool,
-    search_on: bool,
-    by_date: bool,
-    local: bool,
-) -> String {
-    let mut h = String::from("enter: switch");
-    if ended {
-        h.push_str("/resume");
-    }
-    h.push_str("   tab: filter   f2: preview");
+/// key bar it is there for, and what a popup too narrow for all of it cuts is
+/// the end.
+///
+/// In the roomiest wording that fits `width`. It was one fixed line until it
+/// outgrew the popup it is drawn in: at 166 columns it was cut inside f8, and
+/// f10 and f12 were never seen. It also said `(on)` after f3, f4 and f10, which
+/// the border right above it says already (see `label`).
+fn header(script: bool, search_key: bool, width: usize) -> String {
+    // The key, what it does, and that in one word.
+    let mut keys = vec![
+        ("enter", "open", "open"),
+        ("tab", "filter", "filter"),
+        ("f2", "preview", "preview"),
+    ];
     if search_key {
-        h.push_str(if search_on {
-            "   f3: search text (on)"
-        } else {
-            "   f3: search text"
-        });
+        keys.push(("f3", "search text", "text"));
     }
-    h.push_str(if by_date {
-        "   f4: sort by date (on)"
-    } else {
-        "   f4: sort by date"
-    });
-    h.push_str("   f5: refresh");
+    keys.extend([("f4", "by date", "date"), ("f5", "refresh", "refresh")]);
     if script {
-        // "outdated" and not "stale", which it said until the list of those rows
-        // got a Tab stop of its own: two words for one thing on the same screen
-        // reads as two different things. "twice" is f8 pressed again on the
-        // plan it draws, which widens it to every session (see `act::sweep`).
-        h.push_str("   f6: hand off   f7: restart   f8: restart outdated (twice: all)");
+        keys.extend([
+            ("f6", "hand off", "handoff"),
+            ("f7", "restart", "restart"),
+            // "outdated" and not "stale", which it said until the list of those
+            // rows got a Tab stop of its own: two words for one thing on the same
+            // screen reads as two different things. That f8 pressed again on its
+            // plan widens it to every session is said there (see `act::sweep`).
+            ("f8", "restart outdated", "outdated"),
+        ]);
     }
-    // Late, in key order, so it is among the first things a narrow popup cuts.
-    // Bound on every list, the past one included, as f4 is.
-    h.push_str(if local {
-        "   f10: local only (on)"
-    } else {
-        "   f10: local only"
-    });
+    keys.push(("f10", "local", "local"));
     // Not f11, which is full screen in most terminals.
     if script {
-        h.push_str("   f12: switch model");
+        keys.push(("f12", "model", "model"));
     }
     // f9 clears the query, and is named where that matters instead: under a
     // query that matches nothing (see `empty_note`). ctrl-u never had a place
     // here either.
-    h
+    let say = |colon: &str, gap: &str, short: bool| {
+        keys.iter()
+            .map(|(k, long, word)| format!("{}{}{}", k, colon, if short { word } else { long }))
+            .collect::<Vec<_>>()
+            .join(gap)
+    };
+    [say(": ", "   ", false), say(": ", "  ", false)]
+        .into_iter()
+        .find(|h| h.len() <= width)
+        .unwrap_or_else(|| say(" ", "  ", true))
 }
 
 /// The preview's line for a pane whose last restart fell short: how long ago,
@@ -2204,11 +2202,8 @@ pub fn run(src: Source) -> std::io::Result<Outcome> {
                 Paragraph::new(Line::from(Span::styled(
                     header(
                         app.src.script.is_some(),
-                        app.src.ended.is_some(),
                         search_enabled(),
-                        app.searching(),
-                        app.dated(),
-                        app.local,
+                        head.width.into(),
                     ),
                     Style::default().fg(Color::DarkGray),
                 ))),
@@ -4098,22 +4093,32 @@ mod tests {
     /// nothing is worse than a shorter header.
     #[test]
     fn the_header_advertises_only_bound_keys() {
-        let bare = header(false, false, false, false, false, false);
-        assert!(!bare.contains("f7"));
-        assert!(!bare.contains("resume"));
-        assert!(!bare.contains("f3"));
-        assert!(header(true, false, false, false, false, false).contains("f7: restart"));
-        assert!(header(true, false, false, false, false, false).ends_with("f12: switch model"));
-        assert!(!bare.contains("f12"));
-        assert!(header(false, true, false, false, false, false).contains("enter: switch/resume"));
-        assert!(header(false, false, true, true, false, false).contains("(on)"));
-        assert!(!header(false, false, true, false, false, false).contains("(on)"));
-        // sort by date is bound on every list, so every header says it
-        assert!(bare.contains("f4: sort by date") && !bare.contains("(on)"));
-        assert!(header(false, false, false, false, true, false).contains("f4: sort by date (on)"));
-        // local only is bound on every list too, and says when it is on
-        assert!(bare.ends_with("f10: local only"));
-        assert!(header(false, false, false, false, false, true).ends_with("f10: local only (on)"));
+        let bare = header(false, false, 200);
+        for key in ["f3", "f6", "f7", "f8", "f12"] {
+            assert!(!bare.contains(key), "{key} in {bare}");
+        }
+        // sort by date and local only are bound on every list
+        assert!(bare.contains("f4: by date") && bare.ends_with("f10: local"));
+        assert!(header(false, true, 200).contains("f3: search text"));
+        let full = header(true, true, 200);
+        assert!(full.contains("f7: restart") && full.ends_with("f12: model"));
+    }
+
+    /// The popup is 80% of the terminal, less its border and the picker's: 166
+    /// columns on the screen this was reported cut on.
+    #[test]
+    fn the_header_is_worded_to_fit() {
+        let full = header(true, true, 166);
+        assert!(full.len() <= 166, "{} columns", full.len());
+        assert!(full.contains("   f8: restart outdated   "));
+        // then closer together, then a word a key, every key named throughout
+        let closer = header(true, true, full.len() - 1);
+        assert!(closer.contains("  f8: restart outdated  ") && !closer.contains("   "));
+        let short = header(true, true, closer.len() - 1);
+        assert!(short.contains("  f8 outdated  ") && short.ends_with("f12 model"));
+        assert!(short.len() <= 124, "{} columns", short.len());
+        // narrower than that it is cut at the end, by whoever draws it
+        assert_eq!(header(true, true, 50), short);
     }
 
     /// Each function key is the chord it stands in for, and the header names no
@@ -4138,7 +4143,7 @@ mod tests {
         assert_eq!(chord_of(KeyCode::F(8)), None, "F8 is its own action");
         assert_eq!(chord_of(KeyCode::Char('r')), None);
 
-        let full = header(true, true, true, false, false, false);
+        let full = header(true, true, 200);
         for n in 1..=12u8 {
             if full.contains(&format!("f{n}:")) {
                 assert!(
