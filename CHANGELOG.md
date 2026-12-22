@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.38.0](https://github.com/pdecat/taimux/compare/v0.37.0...v0.38.0) (2026-12-22)
+
+
+### Features
+
+* `taimux model` moves every session on one model to another ([e9a9a46](https://github.com/pdecat/taimux/commit/e9a9a46b96bc1eb624aa5afbfd32ab57673673fd))
+* F12 in the picker moves every session on one model to another ([cd8ec64](https://github.com/pdecat/taimux/commit/cd8ec64f6a61c329243b19dab71d8cb59b10c630))
+
+
+### Bug fixes
+
+* a restarted session comes back at the effort it was on ([fe972aa](https://github.com/pdecat/taimux/commit/fe972aae631260a611d53d9b9455aa90d4215d64))
+
 ## [0.37.0](https://github.com/pdecat/taimux/compare/v0.36.0...v0.37.0) (2026-12-21)
 
 
