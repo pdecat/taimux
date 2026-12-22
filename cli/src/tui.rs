@@ -799,6 +799,9 @@ fn room_for_tag(width: u16, count: &str) -> bool {
 /// pasted merge request URL came from sat one Tab away while this list said
 /// "Nothing matches" and no more, and the search was given up as a miss.
 ///
+/// `detached_hits` is the same for the background sessions no pane shows, which
+/// are left out of the past list too and are one Shift-Tab away.
+///
 /// `far` is how many rows local only is keeping off this list, counted only
 /// where that leaves it empty (see `App::far_hits`). A switch that empties a
 /// list and then says nothing about itself reads exactly like a machine with
@@ -812,6 +815,7 @@ fn empty_note(
     ended: bool,
     search_hint: bool,
     live_hits: usize,
+    detached_hits: usize,
     far: usize,
 ) -> Vec<Line<'static>> {
     let mut lines: Vec<String> = Vec::new();
@@ -839,6 +843,16 @@ fn empty_note(
             1 => lines.push("A session still open in a pane matches it: Tab shows it.".into()),
             n => lines.push(format!(
                 "{} sessions still open in panes match it: Tab shows them.",
+                n
+            )),
+        }
+        // Shift-Tab, because that list is the stop before the past one.
+        match detached_hits {
+            0 => {}
+            1 => lines
+                .push("An unattached background session matches it: Shift-Tab shows it.".into()),
+            n => lines.push(format!(
+                "{} unattached background sessions match it: Shift-Tab shows them.",
                 n
             )),
         }
@@ -1086,6 +1100,9 @@ struct App {
     /// query is applied rather than when the note is drawn, since a draw runs on
     /// every tick and this lays out the live rows and reads their index files.
     live_hits: usize,
+    /// …and how many background sessions no pane shows, counted with it: the
+    /// past list leaves those out as well.
+    detached_hits: usize,
     /// How many rows local only is keeping off a list that is empty because of
     /// it, for the empty note to name the key that brings them back. Counted
     /// with `live_hits` and for the same reason.
@@ -1166,8 +1183,14 @@ impl App {
         let mut out: Vec<Line<'static>> = Vec::new();
         let mut body: Vec<Line<'static>> = Vec::new();
         if self.searching() && self.query.chars().count() >= search_min() {
+            // A background session's text is not under its row's id.
+            let filed = taimux_core::detached::split_id(&id).and_then(|_| {
+                taimux_core::detached::indexed(&self.detached)
+                    .into_iter()
+                    .find_map(|(row, at)| (row == id).then_some(at))
+            });
             let hits = index::preview_match(
-                &id,
+                filed.as_deref().unwrap_or(&id),
                 &index::Query::new(&self.query),
                 env::var("TAIMUX_SEARCH_PREVIEW")
                     .and_then(|v| v.parse().ok())
@@ -1518,6 +1541,9 @@ impl App {
     fn fetch(&mut self) {
         if self.mode == Mode::Dead {
             self.past = self.src.ended.as_ref().map(|f| f()).unwrap_or_default();
+            // What an empty past list points at (`detached_hits`). The listing
+            // is the one the rows just made were filtered by, cached.
+            self.load_detached();
         } else {
             self.restarting = (self.src.restarting)();
             self.failed = (self.src.failed)();
@@ -1532,9 +1558,13 @@ impl App {
     /// seconds, and the scan is the one already on screen.
     fn fetch_detached(&mut self) {
         if self.mode == Mode::Detached {
-            if let Some(d) = &self.src.detached {
-                self.detached = d(&self.tsv);
-            }
+            self.load_detached();
+        }
+    }
+
+    fn load_detached(&mut self) {
+        if let Some(d) = &self.src.detached {
+            self.detached = d(&self.tsv);
         }
     }
 
@@ -1679,13 +1709,16 @@ impl App {
         if !self.searching_in(mode) || self.query.chars().count() < search_min() {
             return HashMap::new();
         }
-        // Only the conversations this list can show: see `index::Scope`.
-        let scope = if mode == Mode::Dead {
-            index::Scope::Past
-        } else {
-            index::Scope::Live
+        // Only the conversations this list can show: see `index::Scope`, and
+        // `detached::indexed` for the rows filed under an id not their own.
+        let q = index::Query::new(&self.query);
+        let mut snips = match mode {
+            Mode::Dead => index::snippets(&q, index::Scope::Past),
+            Mode::Detached => {
+                index::snippets_of(&q, &taimux_core::detached::indexed(&self.detached))
+            }
+            _ => index::snippets(&q, index::Scope::Live),
         };
-        let mut snips = index::snippets(&index::Query::new(&self.query), scope);
         // atuin's hits where taimux's own found nothing: its search matches whole
         // words across every machine and the tool calls too, so it finds rows
         // this one cannot, and on a row both found, the substring hit is the one
@@ -1844,7 +1877,14 @@ impl App {
     /// empty note points at.
     fn apply_query(&mut self) {
         self.view = filter(&self.all, &self.query, &self.matcher, self.dated());
-        self.live_hits = self.count_live_hits();
+        self.live_hits = self.count_hits_in(Mode::All);
+        // With no scan in hand, a job a pane shows cannot be told from one
+        // nothing does, and the live list is where that one is.
+        self.detached_hits = if self.src.detached.is_none() || self.tsv.is_empty() {
+            0
+        } else {
+            self.count_hits_in(Mode::Detached)
+        };
         self.far_hits = self.count_far_hits();
     }
 
@@ -1866,18 +1906,19 @@ impl App {
         .len()
     }
 
-    /// How many rows the live list would keep for this query, asked only where
-    /// the past list keeps none: anywhere else it would be a second layout and
-    /// a second read of the index on every keystroke, for a note nobody sees.
+    /// How many rows another list would keep for this query, the live one or the
+    /// unattached background sessions', asked only where the past list keeps
+    /// none: anywhere else it would be one more layout and one more read of the
+    /// index on every keystroke, for a note nobody sees.
     ///
-    /// It is the live list's OWN answer, its search switch included, rather
-    /// than a count of index files that hold the words, so the note never
-    /// promises a row that Tab does not then show.
-    fn count_live_hits(&self) -> usize {
+    /// It is that list's OWN answer, its search switch included, rather than a
+    /// count of index files that hold the words, so the note never promises a
+    /// row that Tab does not then show.
+    fn count_hits_in(&self, list: Mode) -> usize {
         if self.mode != Mode::Dead || !self.view.is_empty() || self.query.trim().is_empty() {
             return 0;
         }
-        filter(&self.layout(Mode::All), &self.query, &self.matcher, false).len()
+        filter(&self.layout(list), &self.query, &self.matcher, false).len()
     }
 
     /// The query changed.
@@ -2093,6 +2134,7 @@ pub fn run(src: Source) -> std::io::Result<Outcome> {
         restarting: HashSet::new(),
         failed: HashMap::new(),
         live_hits: 0,
+        detached_hits: 0,
         far_hits: 0,
         src,
     };
@@ -2253,6 +2295,7 @@ pub fn run(src: Source) -> std::io::Result<Outcome> {
                         app.src.ended.is_some(),
                         search_enabled() && !app.searching(),
                         app.live_hits,
+                        app.detached_hits,
                         app.far_hits,
                     ))
                     .style(Style::default().fg(Color::DarkGray))
@@ -2711,6 +2754,7 @@ mod tests {
             restarting: HashSet::new(),
             failed: HashMap::new(),
             live_hits: 0,
+            detached_hits: 0,
             far_hits: 0,
         };
         a.fetch();
@@ -3036,15 +3080,35 @@ mod tests {
         };
 
         // nothing running at all, which is the reported case
-        let none = text(empty_note(Mode::All, "", false, true, false, false, 0, 0));
+        let none = text(empty_note(
+            Mode::All,
+            "",
+            false,
+            true,
+            false,
+            false,
+            0,
+            0,
+            0,
+        ));
         assert!(none.contains("No agent sessions on this machine"), "{none}");
         assert!(none.contains("Esc closes this"), "{none}");
         // …and with an ended list to offer, it offers it
-        let none_ended = text(empty_note(Mode::All, "", false, true, true, false, 0, 0));
+        let none_ended = text(empty_note(Mode::All, "", false, true, true, false, 0, 0, 0));
         assert!(none_ended.contains("Tab reaches the conversations that ended"));
 
         // something IS running, just not in this state
-        let filtered = text(empty_note(Mode::Input, "", false, false, true, false, 0, 0));
+        let filtered = text(empty_note(
+            Mode::Input,
+            "",
+            false,
+            false,
+            true,
+            false,
+            0,
+            0,
+            0,
+        ));
         assert!(
             filtered.contains("Nothing is waiting for an answer right now"),
             "{filtered}"
@@ -3059,6 +3123,7 @@ mod tests {
             false,
             true,
             false,
+            0,
             0,
             0,
         ));
@@ -3077,6 +3142,7 @@ mod tests {
             true,
             0,
             0,
+            0,
         ));
         assert!(
             hint.contains("f3 (ctrl-t) searches what was said in them too"),
@@ -3093,6 +3159,7 @@ mod tests {
             false,
             1,
             0,
+            0,
         ));
         assert!(
             one.contains("A session still open in a pane matches it: Tab shows it."),
@@ -3107,6 +3174,7 @@ mod tests {
             true,
             false,
             2,
+            0,
             0,
         ));
         assert!(
@@ -3123,13 +3191,24 @@ mod tests {
             true,
             false,
             0,
+            0,
             2,
         ));
         assert!(
             far_q.contains("2 sessions on other hosts match it: f10 (ctrl-f) shows them."),
             "{far_q}"
         );
-        let far = text(empty_note(Mode::Idle, "", false, false, true, false, 0, 1));
+        let far = text(empty_note(
+            Mode::Idle,
+            "",
+            false,
+            false,
+            true,
+            false,
+            0,
+            0,
+            1,
+        ));
         assert!(
             far.contains("Local only is hiding one on another host: f10 (ctrl-f) shows it."),
             "{far}"
@@ -3137,7 +3216,17 @@ mod tests {
         assert!(!q.contains("f10"), "nothing hidden, nothing to name: {q}");
 
         // the ended list, before anything has ended
-        let dead = text(empty_note(Mode::Dead, "", false, false, true, false, 0, 0));
+        let dead = text(empty_note(
+            Mode::Dead,
+            "",
+            false,
+            false,
+            true,
+            false,
+            0,
+            0,
+            0,
+        ));
         assert!(
             dead.contains("No past conversations have been found here yet"),
             "{dead}"
@@ -3146,7 +3235,7 @@ mod tests {
         // …and before the first scan has come back at all, which is the state a
         // popup used to show as an empty box. It outranks every other case,
         // because none of them is known yet.
-        let scanning = text(empty_note(Mode::All, "", true, true, true, false, 0, 0));
+        let scanning = text(empty_note(Mode::All, "", true, true, true, false, 0, 0, 0));
         assert!(
             scanning.contains("Looking for agent sessions"),
             "{scanning}"
@@ -3159,6 +3248,7 @@ mod tests {
             false,
             true,
             false,
+            0,
             0,
             0,
         ));
@@ -3577,13 +3667,69 @@ mod tests {
         a.rebuild();
         assert_eq!(ids(&a), ["bg:aaaaaaaa"]);
         // the empty note says what the list is for
-        let note: Vec<String> = empty_note(Mode::Detached, "", false, false, true, false, 0, 0)
+        let note: Vec<String> = empty_note(Mode::Detached, "", false, false, true, false, 0, 0, 0)
             .into_iter()
             .map(|l| l.to_string())
             .collect();
         assert!(note
             .iter()
             .any(|l| l.contains("Every background session is attached")));
+    }
+
+    /// What was said in a background session finds it in its own list, on the
+    /// row and in the preview, though its text is filed as a conversation's on no
+    /// pane and its row is named after its job.
+    #[test]
+    fn the_detached_list_is_searched_by_what_was_said() {
+        let _g = env::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("taimux-bgsearch-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("taimux/index")).unwrap();
+        let vars = ["XDG_RUNTIME_DIR", "CLAUDE_CONFIG_DIR"];
+        let was = vars.map(std::env::var_os);
+        for v in vars {
+            std::env::set_var(v, &d);
+        }
+        let url = "https://git.example.test/group/project/-/issues/60553";
+        for (key, said) in [("/p/a.jsonl", url), ("/p/b.jsonl", "something else")] {
+            let id = index::past_id("claude", key);
+            std::fs::write(
+                index::index_dir().join(index::key_for(&id)),
+                format!("idx 1 1 {id} {key}\nwe opened {said} together\n"),
+            )
+            .unwrap();
+        }
+        let mut a = app(THREE);
+        a.mode = Mode::Detached;
+        a.search = true;
+        a.detached = [("aaaaaaaa", "a"), ("bbbbbbbb", "b")]
+            .iter()
+            .map(|(j, k)| {
+                format!(
+                    "bg:{j}\t2h\t/w\tclaude\t\tinput\t-\tparked {k}\t1000\t-\t-\t-\t/p/{k}.jsonl\n"
+                )
+            })
+            .collect();
+        a.query = url.into();
+        a.query_changed();
+        let found = ids(&a);
+        let said: String = a.preview().0.iter().map(|l| l.to_string()).collect();
+        // ctrl-t is this list's switch as well
+        a.toggle_search();
+        let off = ids(&a);
+        for (v, w) in vars.iter().zip(was) {
+            match w {
+                Some(w) => std::env::set_var(v, w),
+                None => std::env::remove_var(v),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+
+        assert_eq!(found, ["bg:aaaaaaaa"]);
+        assert!(
+            said.contains("⌕") && said.contains("issues/60553"),
+            "{said}"
+        );
+        assert!(off.is_empty(), "{off:?}");
     }
 
     /// A machine with only shells on it has no sessions, even though every one
@@ -3610,7 +3756,7 @@ mod tests {
             "ha:%4\td:1.1\t/w\tclaude\t2.1\tidle\t-\tthere\n",
             true
         ));
-        let note: Vec<String> = empty_note(Mode::Panes, "", false, true, false, false, 0, 0)
+        let note: Vec<String> = empty_note(Mode::Panes, "", false, true, false, false, 0, 0, 0)
             .into_iter()
             .map(|l| l.to_string())
             .collect();
@@ -3757,6 +3903,58 @@ mod tests {
         c.query_changed();
         assert!(c.view.is_empty());
         assert_eq!(c.live_hits, 0);
+    }
+
+    /// The past list leaves out the background sessions agent view still runs as
+    /// well, so it points at their list the same way, and Shift-Tab gets there
+    /// with the query still typed. One a pane shows is the live list's to count.
+    #[test]
+    fn an_empty_past_list_counts_the_unattached_background_sessions_too() {
+        let mut a = app(THREE);
+        a.src.ended = Some(Box::new(|| PAST.to_string()));
+        a.src.detached = Some(Arc::new(|tsv: &str| {
+            let shown = taimux_core::detached::shown(tsv);
+            ["aaaaaaaa", "bbbbbbbb"]
+                .iter()
+                .filter(|j| !shown.contains(**j))
+                .map(|j| format!("bg:{j}\t2h\t/w\tclaude\t\tinput\t-\tquince {j}\t1000\t-\n"))
+                .collect()
+        }));
+        a.tsv = format!(
+            "{}\n%9\tw:9.1\t/w\tclaude\t2.1\tidle\t-\tattached\t1\t-\tbbbbbbbb\n",
+            a.tsv.trim_end()
+        );
+        a.mode = Mode::Dead;
+        a.query = "quince".into();
+        a.fetch();
+        a.rebuild();
+        assert!(a.view.is_empty(), "no past row says it: {:?}", ids(&a));
+        assert_eq!((a.live_hits, a.detached_hits), (0, 1));
+        let note = |n: usize| -> String {
+            empty_note(Mode::Dead, "quince", false, false, true, false, 0, n, 0)
+                .into_iter()
+                .map(|l| l.to_string())
+                .collect()
+        };
+        assert!(note(1).contains("An unattached background session matches it: Shift-Tab"));
+        assert!(note(2).contains("2 unattached background sessions match it: Shift-Tab"));
+        assert!(!note(0).contains("background"));
+        // before any scan, which of them a pane shows is not known
+        let tsv = std::mem::take(&mut a.tsv);
+        a.query_changed();
+        assert_eq!(a.detached_hits, 0);
+        a.tsv = tsv;
+        // …and Shift-Tab does land on it
+        a.step_mode(true);
+        assert_eq!(a.mode, Mode::Detached);
+        assert_eq!(ids(&a), ["bg:aaaaaaaa"]);
+        assert_eq!(a.detached_hits, 0, "a list with the row needs no pointer");
+        // a past list with a match of its own needs none either
+        a.query = "tart".into();
+        a.step_mode(false);
+        assert_eq!(a.mode, Mode::Dead);
+        assert!(!a.view.is_empty());
+        assert_eq!(a.detached_hits, 0);
     }
 
     /// Why by date is not simply "leave every match where it stands". The

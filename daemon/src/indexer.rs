@@ -197,6 +197,10 @@ pub fn index_one(id: &str, agent: &str, key: &str) -> bool {
 /// That was silent: every pane with a `SessionStart` pane map resolved anyway off
 /// that map, and only a `claude attach` pane, whose client writes none, came back
 /// unresolved.
+///
+/// The transcript is that of the session the pane SHOWS, which for agent view's
+/// clients is one another process runs, named only by the screen: see
+/// `conv::shown_in_pane`. The capture is taken for those panes alone.
 pub fn live_transcripts(rows: &str) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     for line in rows.lines() {
@@ -206,8 +210,9 @@ pub fn live_transcripts(rows: &str) -> Vec<(String, PathBuf)> {
         }
         let (id, cwd) = (f[0], f[2]);
         let pid: i32 = f[4].parse().unwrap_or(0);
-        if let Some(r) = conv::resolve_from_pane(id, cwd, pid) {
-            out.push((id.to_string(), r.transcript));
+        let screen = || taimux_core::tmux::capture(id).unwrap_or_default();
+        if let Some(tr) = conv::shown_in_pane(id, cwd, pid, &screen) {
+            out.push((id.to_string(), tr));
         }
     }
     out

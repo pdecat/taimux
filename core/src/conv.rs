@@ -166,6 +166,38 @@ pub fn resolve_from_pane(pane: &str, cwd: &str, pid: i32) -> Option<Resolved> {
     from_rungs(pane, cwd, &argv_of(pid))
 }
 
+/// The transcript of the session this pane SHOWS, whichever process runs it:
+/// what the indexer reads, so that a row is found by what is said in it.
+///
+/// `resolve_from_pane` stops short of that on purpose, since `restart` acts on
+/// its answer and would resume a session another process is running. Reading
+/// one is safe, and refusing it here too made a background session on screen
+/// in agent view unfindable: its pane had no index, its text was filed as a
+/// past conversation's, and the past list leaves out what agent view still
+/// runs. A URL pasted into the picker matched nothing in any list, while the
+/// session that had opened that issue the same morning sat in a pane.
+///
+/// Agent view on its own list shows no session, and neither does one whose
+/// session is not named on screen. The pane map is not asked about either: what
+/// it holds was written by whatever the pane ran before.
+///
+/// `screen` is only read for a pane whose session is another process's, as in
+/// `status::of`.
+pub fn shown_in_pane(
+    pane: &str,
+    cwd: &str,
+    pid: i32,
+    screen: &dyn Fn() -> String,
+) -> Option<PathBuf> {
+    match crate::status::of(pid, screen).filter(|o| o.via.elsewhere()) {
+        // By id where it is not under its own directory's project, since a job
+        // keeps the project it was created in.
+        Some(o) => o.transcript().or_else(|| transcript_by_id(&o.session_id)),
+        None if agent_view(&argv_of(pid)) => None,
+        None => resolve_from_pane(pane, cwd, pid).map(|r| r.transcript),
+    }
+}
+
 /// The rungs after the status file, with the argv handed in so they can be
 /// tested without a live process.
 fn from_rungs(pane: &str, cwd: &str, argv: &[String]) -> Option<Resolved> {
@@ -388,6 +420,84 @@ mod attach_tests {
 
         std::env::remove_var("CLAUDE_CONFIG_DIR");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A pane on agent view is on the session its screen names, for a reader:
+    /// the indexer. `restart` goes on being told nothing, since resuming that
+    /// session in this pane would run it twice.
+    ///
+    /// Live example: a pane showed the session that had filed an issue that
+    /// morning, and the issue's URL found it in no list at all.
+    #[test]
+    fn an_agent_view_pane_is_read_as_the_session_on_its_screen() {
+        use std::process::{Command, Stdio};
+        let _guard = crate::env::ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("jmshown{}", std::process::id()));
+        let proj = root.join("projects/-w-other");
+        let panes = root.join("tmux-panes");
+        for d in [&proj, &panes, &root.join("sessions")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::env::set_var("CLAUDE_CONFIG_DIR", &root);
+        // `<shell> agents`, waiting on a pipe: agent view's argv, and killing it
+        // leaves nothing behind.
+        std::fs::write(root.join("agents"), "read -r _\n").unwrap();
+        let spawn = || {
+            Command::new("sh")
+                .arg("agents")
+                .current_dir(&root)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let (mut view, mut worker) = (spawn(), spawn());
+        let (vpid, wpid) = (view.id() as i32, worker.id() as i32);
+        let stat = std::fs::read_to_string(format!("/proc/{wpid}/stat")).unwrap();
+        let start = crate::proc::start_time(&stat).unwrap();
+        let sid = "1ccdd99b-c7fe-4128-b73b-7ea56c671623";
+        // Its directory is not the project it is kept under: found by its id.
+        std::fs::write(
+            root.join(format!("sessions/{wpid}.json")),
+            format!(
+                r#"{{"pid":{wpid},"sessionId":"{sid}","cwd":"/w/moved","procStart":"{start}","kind":"bg","jobId":"1ccdd99b","name":"proj: the issue","status":"busy"}}"#
+            ),
+        )
+        .unwrap();
+        let tr = proj.join(format!("{sid}.jsonl"));
+        std::fs::write(&tr, "").unwrap();
+        // what the pane ran before agent view, which its map still names
+        let before = root.join("before.jsonl");
+        std::fs::write(&before, "").unwrap();
+        std::fs::write(
+            panes.join("7.json"),
+            format!(r#"{{"transcript_path":"{}","cwd":"/w"}}"#, before.display()),
+        )
+        .unwrap();
+
+        // exec has to have happened for the argv to be the shell's
+        for _ in 0..200 {
+            if agent_view(&argv_of(vpid)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let on = |s: &'static str| shown_in_pane("%7", "/w", vpid, &move || s.to_string());
+        let named = on("──── proj: the issue ─\n❯ \n");
+        let list = on("  ↑/↓ to select\n");
+        let acting = resolve_from_pane("%7", "/nowhere", vpid);
+        for p in [&mut view, &mut worker] {
+            let _ = p.kill();
+            let _ = p.wait();
+        }
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(named, Some(tr));
+        assert_eq!(
+            list, None,
+            "its own list shows no session, nor the last one"
+        );
+        assert_eq!(acting, None, "and restart is never handed it");
     }
 
     /// An attach client fires no hook, so the map its pane carries is the

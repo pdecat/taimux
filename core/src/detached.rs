@@ -177,17 +177,19 @@ pub fn detail(job: &str) -> Option<String> {
 
 /// The rows of every active job no pane shows, newest first, in the fields a
 /// pane row has:
-///   `bg:<job> \t <age> \t cwd \t claude \t version \t state \t - \t name \t last \t - \t - \t model`
+///   `bg:<job> \t <age> \t cwd \t claude \t version \t state \t - \t name \t last \t - \t - \t model \t transcript`
 ///
 /// `shown` holds the job ids the pane scan found on screen somewhere. The age
 /// stands where a pane's label would, as a past row's does, and `last` is when
-/// its transcript was last written, in milliseconds, for ctrl-s.
+/// its transcript was last written, in milliseconds, for ctrl-s. The transcript
+/// is a field no other row has, for the search: see `indexed`.
 pub fn rows(jobs: &[Job], shown: &HashSet<String>, now: i64) -> String {
     let mut prober = crate::version::Prober::new();
     let mut out: Vec<(i64, String)> = Vec::new();
     for j in jobs.iter().filter(|j| !shown.contains(&j.id)) {
-        let last = j
-            .transcript()
+        let tr = j.transcript();
+        let last = tr
+            .as_ref()
             .and_then(|p| std::fs::metadata(p).ok())
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -202,7 +204,7 @@ pub fn rows(jobs: &[Job], shown: &HashSet<String>, now: i64) -> String {
         };
         // Nor a model, for the same reason.
         let model = (j.pid > 0)
-            .then(|| crate::model::of_session(&j.transcript()?, j.pid))
+            .then(|| crate::model::of_session(tr.as_ref()?, j.pid))
             .flatten()
             .map_or("-".to_string(), |r| r.short());
         let title = if j.name.is_empty() {
@@ -213,7 +215,7 @@ pub fn rows(jobs: &[Job], shown: &HashSet<String>, now: i64) -> String {
         out.push((
             last,
             format!(
-                "{}{}\t{}\t{}\tclaude\t{}\t{}\t-\t{}\t{}\t-\t-\t{}\n",
+                "{}{}\t{}\t{}\tclaude\t{}\t{}\t-\t{}\t{}\t-\t-\t{}\t{}\n",
                 PREFIX,
                 j.id,
                 crate::index::age(last / 1000, now),
@@ -222,12 +224,31 @@ pub fn rows(jobs: &[Job], shown: &HashSet<String>, now: i64) -> String {
                 j.row_state(),
                 title.replace('\t', " "),
                 last,
-                model
+                model,
+                tr.map_or("-".to_string(), |p| p.display().to_string())
             ),
         ));
     }
     out.sort_by_key(|(last, _)| std::cmp::Reverse(*last));
     out.into_iter().map(|(_, l)| l).collect()
+}
+
+/// Each of this list's rows with the id its text is indexed under, as
+/// `(row id, index id)`.
+///
+/// On no pane, a job's conversation is indexed as every other conversation on no
+/// pane is, under its past id, so its row has to be told where to look. Before
+/// it was, no background session could be found by what was said in it: this
+/// list looked under the row's own id, where nothing is ever filed, and the past
+/// list, which has the text, leaves these conversations out.
+pub fn indexed(rows: &str) -> Vec<(String, String)> {
+    rows.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let tr = f.get(12).filter(|t| !t.is_empty() && **t != "-")?;
+            Some((f[0].to_string(), crate::index::past_id("claude", tr)))
+        })
+        .collect()
 }
 
 /// The job ids the rows of a pane scan say their panes show: the eleventh
@@ -364,7 +385,28 @@ mod tests {
             f[0][8], "2000000",
             "dated by when it started, lacking a transcript"
         );
-        assert_eq!(f[0][10..], ["-", "-"], "on no pane, and no worker");
+        assert_eq!(
+            f[0][10..],
+            ["-", "-", "-"],
+            "on no pane, no worker, and nothing said yet"
+        );
+    }
+
+    /// A row says where its text is filed, which is not under its own id: the
+    /// job's name and its conversation's are different things. One nothing has
+    /// been said in has nowhere to look.
+    #[test]
+    fn a_row_is_searched_under_its_conversation() {
+        let rows = "bg:aaaaaaaa\t2h\t/w\tclaude\t\tinput\t-\tt\t1\t-\t-\t-\t/p/a b.jsonl\n\
+                    bg:bbbbbbbb\t2h\t/w\tclaude\t\tinput\t-\tt\t1\t-\t-\t-\t-\n\
+                    bg:cccccccc\t2h\t/w\tclaude\t\tinput\t-\tt\t1\t-\n";
+        assert_eq!(
+            indexed(rows),
+            [(
+                "bg:aaaaaaaa".to_string(),
+                "dead:claude:/p/a b.jsonl".to_string()
+            )]
+        );
     }
 
     /// What the scan says panes show: a local row's eleventh field, never

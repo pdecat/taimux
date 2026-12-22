@@ -181,23 +181,38 @@ pub fn snippets(q: &Query, scope: Scope) -> HashMap<String, String> {
         let Some((pane, blob)) = read_entry(&e.path()) else {
             continue;
         };
-        let hay = q.haystack(&blob);
-        let mut parts: Vec<String> = Vec::new();
-        let mut all = true;
-        for t in &q.terms {
-            match find_at(&hay, t) {
-                Some((at, len)) => parts.push(window(&blob, at, len, ROW_CTX)),
-                None => {
-                    all = false;
-                    break;
-                }
-            }
-        }
-        if all && !parts.is_empty() {
-            out.insert(pane, parts.join(" · "));
+        if let Some(s) = snippet(q, &blob) {
+            out.insert(pane, s);
         }
     }
     out
+}
+
+/// The same, for rows indexed under another id than their own, as
+/// `(row id, index id)`: agent view's background sessions, whose text is filed
+/// as the conversation it is and whose rows are named after their job. Only
+/// their own files are opened, a handful where the history is a thousand.
+pub fn snippets_of(q: &Query, rows: &[(String, String)]) -> HashMap<String, String> {
+    rows.iter()
+        .filter_map(|(row, id)| {
+            let (_, blob) = read_entry(&index_dir().join(key_for(id)))?;
+            Some((row.clone(), snippet(q, &blob)?))
+        })
+        .collect()
+}
+
+/// What a blob shows for a query, or None unless every term is in it.
+fn snippet(q: &Query, blob: &str) -> Option<String> {
+    if q.terms.is_empty() {
+        return None;
+    }
+    let hay = q.haystack(blob);
+    let mut parts: Vec<String> = Vec::new();
+    for t in &q.terms {
+        let (at, len) = find_at(&hay, t)?;
+        parts.push(window(blob, at, len, ROW_CTX));
+    }
+    Some(parts.join(" · "))
 }
 
 /// One place a term lands, split so the caller can pick the term out however it

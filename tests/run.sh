@@ -2172,7 +2172,7 @@ esac
 if [ "$1" = capture-pane ]; then
   if [ -e "$CSCOUNTER" ]; then printf '%s\n' "✽ Twisting… (35s · ↓ 1.6k tokens)"
   else printf '%s\n' "✻ Crunched for 9m 55s · done 11:07 AM"; fi
-  printf '%s\n' "────────────────" "❯ " "────────────────" "  ⏵⏵ auto mode on · ? for shortcuts"
+  printf '%s\n' "────────────────${CSLABEL:+ $CSLABEL ─}" "❯ " "────────────────" "  ⏵⏵ auto mode on · ? for shortcuts"
 fi
 exit 0
 CSFAKE
@@ -2205,6 +2205,42 @@ CSFAKE
   eq  "a session that says it is idle is idle"             "idle"  "$(csrow)"
   rm -f "$CSH/cfg/sessions/$CSPID.json"
   eq  "…where the counter alone would say it works"        "run"   "$(csrow)"
+
+  # A pane on agent view shows a session another process runs, and only its
+  # screen says which. Its text used to be filed as a past conversation's, which
+  # the past list leaves out while agent view still runs it, so what was said in
+  # it found it in no list at all.
+  CSURL='https://git.example.test/group/project/-/issues/60553'
+  CSSID="1ccdd99b-c7fe-4128-b73b-7ea56c671623"
+  mkdir -p "$CSH/av" "$CSH/avhome" "$CSH/avrun" "$CSH/cfg/projects/-w-bg"
+  printf 'read -r _\n' > "$CSH/av/agents"     # what `claude agents` runs, claude being a bash
+  read -r CSTTY CSPID < <(cstmux new-window -P -F '#{pane_tty} #{pane_pid}' -c "$CSH/av" \
+    "exec '$CSH/bin/claude' agents")
+  csn=0
+  while [ "$csn" -lt 40 ] && ! tr '\0' ' ' < "/proc/$CSPID/cmdline" | grep -q 'claude agents'; do
+    csn=$((csn+1)); sleep 0.05
+  done
+  sleep 60 & CSWORKER=$!
+  printf '{"pid":%s,"sessionId":"%s","cwd":"/w/bg","procStart":"%s","kind":"bg","jobId":"1ccdd99b","name":"proj: the issue","status":"idle"}\n' \
+    "$CSWORKER" "$CSSID" "$(cut -d' ' -f22 "/proc/$CSWORKER/stat")" > "$CSH/cfg/sessions/$CSWORKER.json"
+  printf '{"type":"user","message":{"role":"user","content":"opened %s just now"},"cwd":"/w/bg","version":"2.1.355"}\n' \
+    "$CSURL" > "$CSH/cfg/projects/-w-bg/$CSSID.jsonl"
+  csav() {  # label on the pane's screen, then the taimux arguments
+    local label="$1"; shift
+    PATH="$CSH/ft:$PATH" CSTTY="$CSTTY" TMP="$TMP" CSCOUNTER="$CSH/none" CSLABEL="$label" HOME="$CSH/avhome" \
+      XDG_RUNTIME_DIR="$CSH/avrun" CLAUDE_CONFIG_DIR="$CSH/cfg" TAIMUX_CLAUDE_STATUS=1 \
+      TAIMUX_SEARCH=1 TAIMUX_SESSIONS=1 "$CSBIN" "$@" 2>/dev/null
+  }
+  csav "proj: the issue" index --force
+  eq  "what an agent view pane's session said finds that pane" "%09" \
+      "$(csav "" snips "$CSURL" | cut -f1)"
+  eq  "…which its conversation is filed as being on"           "%09" \
+      "$(awk -F'\t' 'NR>1 {print $2}' "$CSH/avrun/taimux/sessions")"
+  # back on agent view's own list, the pane shows no session any more
+  csav "" index --force
+  eq  "and once it shows another, the text is off that pane" \
+      "dead:claude:$CSH/cfg/projects/-w-bg/$CSSID.jsonl" "$(csav "" snips "$CSURL" | cut -f1)"
+  kill "$CSWORKER" 2>/dev/null; wait "$CSWORKER" 2>/dev/null
 
   cstmux kill-server 2>/dev/null
 fi

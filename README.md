@@ -1117,6 +1117,11 @@ same reason: it has to know which conversation a pane is on, and claude is the
 only agent that publishes that. Live rows for other agents still match on what
 they show.
 
+A pane that shows a [background session](#in-claude-codes-own-words), agent view
+(`claude agents`) included, is searched by what **that** session said, and moves
+with it when you pick another off agent view's list. A background session
+[no pane shows](#background-sessions-not-attached) is found in its own list.
+
 For a **[past session](#past-sessions)** that limit does not apply, because a
 conversation on disk names itself: every agent's history is indexed, so a word
 from inside a Gemini chat or an OpenCode session finds it too. Each is boiled
@@ -1319,7 +1324,8 @@ after showing the plan (see
 
 Their conversations are **off the past list**, running or parked: a job is not
 past, and it is listed once, here, the way a session open in a pane is listed
-once, in the live lists.
+once, in the live lists. Typing here [searches what was said](#searching-what-a-session-said)
+in them, as it does everywhere else.
 
 The stop is in the ring only where agent view has ever run a job (there is a
 `~/.claude/jobs`): anywhere else it could only ever be empty. The listing is the
@@ -1467,7 +1473,10 @@ A session still open in a pane matches it: Tab shows it.
 lists every live session. The count is the live list's own answer, its `Ctrl-t`
 switch included, so the note never promises a row that `Tab` then fails to show.
 It is only worked out when this list comes up empty: anywhere else it would be a
-second layout on every keystroke, for a line nobody sees.
+second layout on every keystroke, for a line nobody sees. A
+[background session no pane shows](#background-sessions-not-attached) is left out
+of this list as well, and is pointed at the same way, with `Shift-Tab`, since its
+list is the stop before this one.
 
 ### Back where it ran
 
