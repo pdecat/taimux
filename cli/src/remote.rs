@@ -57,19 +57,19 @@ pub fn remote_taimux() -> &'static str {
 const INDEX_DUMP_CMD: &str = "index-dump";
 
 /// What `fetch` asks a remote host for: its rows, with the ninth field saying
-/// when each session last said something and the tenth whether it left work in
-/// flight.
+/// when each session last said something, the tenth whether it left work in
+/// flight and the twelfth which model it is on.
 ///
-/// A taimux too old to know `--background` ignores it and answers the nine
-/// `--since` asks for, and one too old for both answers the eight fields it
-/// always did, since `list` read no arguments then. `render` takes all three
-/// as they are, so asking for more costs an older host nothing.
+/// A taimux too old to know a flag ignores it and answers the fields the others
+/// ask for, down to the eight it always did, since `list` read no arguments
+/// then. `render` takes them all as they are, so asking for more costs an older
+/// host nothing.
 ///
 /// `--panes` adds a row for every pane over there that runs no agent, in state
 /// `pane`, for the every-pane list. A host too old to know it answers with its
 /// agent rows alone, so its plain panes are missing from that one list and
 /// nothing else changes.
-const LIST_CMD: &str = "list --since --background --panes";
+const LIST_CMD: &str = "list --since --background --model --panes";
 
 /// The far side's tmux client that sits in OUR ssh pane, as a shell snippet
 /// printing `<client> <its current pane>`, or nothing.
@@ -412,9 +412,11 @@ pub fn render(host: &str, dir: &Path) -> String {
                 continue;
             }
             // Eight fields from a host that predates `--since`, nine from one
-            // that predates `--background`, ten from one that answered both.
-            // Anything else is a shape this build cannot read.
-            if matches!(line.split('\t').count(), 8..=10) {
+            // that predates `--background`, ten from one that predates
+            // `--model` and for a pane with no agent, twelve from one that
+            // answered them all. Anything else is a shape this build cannot
+            // read.
+            if matches!(line.split('\t').count(), 8..=10 | 12) {
                 s.push_str(&format!("{}:{}\n", host, line));
             } else {
                 bad += 1;
@@ -1047,7 +1049,7 @@ mod tests {
             render("ha", &d),
             "ha:%6\tmain:1.7\t/w\tclaude\t2.1.1\tidle\t-\tover there\t1700000000000\tbg\n"
         );
-        assert!(LIST_CMD.contains(" --background"));
+        assert!(LIST_CMD.contains(" --background") && LIST_CMD.contains(" --model"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

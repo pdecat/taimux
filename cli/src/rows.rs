@@ -365,6 +365,8 @@ struct Item {
     cwd: String,
     session: String,
     since: Option<i64>,
+    /// The model it is on, `O5.6/xh`, or empty where nothing says.
+    model: String,
 }
 
 #[derive(Default)]
@@ -517,6 +519,13 @@ pub fn build(lines: &str, input: &Input) -> Vec<Row> {
             // A ninth field, where the row has one: `-` or nothing at all is
             // "not known", and so is anything that is not a number.
             since: f.get(8).and_then(|s| s.parse().ok()),
+            // A twelfth, likewise.
+            model: f
+                .get(11)
+                .filter(|m| **m != "-")
+                .copied()
+                .unwrap_or_default()
+                .to_string(),
         });
     }
 
@@ -600,7 +609,18 @@ pub fn build(lines: &str, input: &Input) -> Vec<Row> {
         pathw = pathw.max(vlen(&it.path));
     }
     pathw = pathw.min(30);
-    let tailw = pathw + 1 + agw + if verw > 0 { 1 + verw } else { 0 };
+    let mut tailw = pathw + 1 + agw + if verw > 0 { 1 + verw } else { 0 };
+    // The model is the one column that has to earn its place: it is shown where
+    // the summary, which is what the list is read for, still has room to be read
+    // beside it. Decided on the width and the columns, never on the summaries,
+    // or the column would come and go as sessions renamed themselves.
+    let mut modw = items.iter().map(|i| vlen(&i.model)).max().unwrap_or(0);
+    if input.width > 0 && summary_room(input.width, labelw, tailw + 1 + modw) < MODEL_SUMMARY {
+        modw = 0;
+    }
+    if modw > 0 {
+        tailw += 1 + modw;
+    }
 
     let mut out = Vec::new();
     for (i, it) in items.iter().enumerate() {
@@ -674,7 +694,15 @@ pub fn build(lines: &str, input: &Input) -> Vec<Row> {
         // under its id was said by a session that has left it.
         let snip = input.snips.get(&it.id).filter(|_| !it.plain).filter(|_| {
             !says_it(
-                &format!("{} {} {} {} {}", plabel, sum, it.path, it.agent, it.version),
+                &format!(
+                    "{} {} {} {} {} {}",
+                    plabel,
+                    sum,
+                    it.path,
+                    it.agent,
+                    it.version,
+                    if modw > 0 { &it.model } else { "" }
+                ),
                 &terms,
             )
         });
@@ -712,6 +740,17 @@ pub fn build(lines: &str, input: &Input) -> Vec<Row> {
                         version_paint(&it.host, &it.agent, &it.version, &it.state, input.newver),
                     ));
                 }
+            }
+            // Left-aligned, unlike the two before it: `O5.6/h` over `O5.6/xh`
+            // reads down the list by model, with the efforts beside them.
+            if modw > 0 {
+                cells.push(cell(" ", PLAIN));
+                // None at all where there is no model: an empty cell with a
+                // colour would stop the trim below short of the space before it.
+                if !it.model.is_empty() {
+                    cells.push(cell(it.model.clone(), PATH));
+                }
+                cells.push(cell(spaces(modw - vlen(&it.model)), PLAIN));
             }
         }
         trim_trailing(&mut cells);
@@ -758,6 +797,10 @@ fn summary_room(width: usize, labelw: usize, tailw: usize) -> usize {
 /// Below this a summary says nothing, so the table gives way instead.
 const MIN_SUMMARY: usize = 20;
 
+/// What a summary has to be left with for the model to be shown: enough for
+/// `<project>: <title>` to be read whole, more often than not.
+const MODEL_SUMMARY: usize = 60;
+
 /// Cut to a display width, with an ellipsis where it was cut.
 ///
 /// `0` is no limit. Character-wise and width-aware, so a double-width character
@@ -802,6 +845,42 @@ mod tests {
     const THREE: &str = "%10\twork:1.1\t/home/p/proj/web\tclaude\t2.1.229\trun\t-\t◐ Refactor auth\n\
                          %11\tops:2.1\t/home/p\tgemini\t0.41.2\trun\t-\t⠂ tests\n\
                          %12\tops:3.1\t/home/p/longdir/another-very-long-project-name-here\tcodex\t\trun\t-\t◐ X";
+
+    /// The model has a column where the summary keeps its room beside it, and
+    /// none at all, on any row, where it does not.
+    #[test]
+    fn the_model_is_shown_where_there_is_room() {
+        let lines = "%1\tw:1.1\t/w/a\tclaude\t2.1.229\tidle\t-\tone\t-\t-\t-\tO5.6/xh\n\
+                     %2\tw:1.2\t/w/bb\tclaude\t2.1.229\tidle\t-\ttwo\t-\t-\t-\tO5.6/h\n\
+                     %3\tw:1.3\t/w/a\tcodex\t0.1.2\tidle\t-\tthree\t-\t-\t-\t-\n\
+                     ha:%4\tw:1.4\t/w/a\tclaude\t2.1.229\tidle\t-\told host\t-\t-";
+        let plain = |width: usize| -> Vec<String> {
+            let input = Input {
+                width,
+                ..Default::default()
+            };
+            build(lines, &input).iter().map(Row::plain).collect()
+        };
+        // label, marker and gaps, path, then agent, version and model with a
+        // space before each
+        let narrowest = 15 + 5 + 4 + 7 + 8 + 8 + MODEL_SUMMARY;
+        let r = plain(narrowest);
+        assert!(r[0].ends_with(" claude 2.1.229 O5.6/xh"), "{r:?}");
+        assert_eq!(vlen(&r[0]), narrowest, "flush with the right edge");
+        // the columns before it stay in line, on a row with none as well
+        let at = |s: &str| s.find(" w/").unwrap();
+        assert!(r.iter().all(|l| at(l) == at(&r[0])), "{r:?}");
+        assert!(
+            r[2].ends_with("0.1.2") && r[3].ends_with("2.1.229"),
+            "{r:?}"
+        );
+
+        let r = plain(narrowest - 1);
+        assert!(!r.iter().any(|l| l.contains("O5.6")), "{r:?}");
+        assert_eq!(vlen(&r[0]), narrowest - 1, "its columns go to the summary");
+        // no width to go by is no reason to leave it out
+        assert!(plain(0)[0].ends_with("O5.6/xh"));
+    }
 
     #[test]
     fn the_pane_id_is_the_hidden_last_field() {

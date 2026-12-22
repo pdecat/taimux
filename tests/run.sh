@@ -885,6 +885,9 @@ if [ -x "$WBIN" ]; then
        "$("$WBIN" list --since --background 2>&1 | awk -F'\t' '{print NF; exit}')"
     eq "…which brings the ninth along by itself"    "10" \
        "$("$WBIN" list --background 2>&1 | awk -F'\t' '{print NF; exit}')"
+    # The twelfth, the model it is on, likewise, after an eleventh sent empty.
+    eq "…and twelve for one that asks with --model" "12" \
+       "$("$WBIN" list --since --background --model 2>&1 | awk -F'\t' '{print NF; exit}')"
   else
     skip "no agent panes on this machine to shape-check"
   fi
@@ -2053,6 +2056,9 @@ MOFAKE
   }
 
   has "a session's model and effort are listed"  "$(morun)" "opus-5-5/xhigh"
+  has "…and carried by its row, last"             "$(PATH="$MOH/ft:$PATH" TMUXLOG="$MOLOG" \
+      MOTTY="$MOTTY" MOCWD="$TMP" HOME="$MOH" XDG_RUNTIME_DIR="$MOH/run" "$MOBIN" list-local --model |
+      awk -F'\t' '{print NF " " $NF}')" "12 O5.5/xh"
   MOOUT="$(morun O5.5/xh O5.6/max -n)"
   has "it is planned for the other model"        "$MOOUT" "opus-5-5/xhigh -> opus-5-6/max"
   has "…resumed with both flags"                 "$MOOUT" "--model claude-opus-5-6 --effort max"

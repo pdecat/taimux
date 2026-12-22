@@ -20,7 +20,9 @@
 //!   back and NOT the effort, which starts over at the model's own setting.
 
 use crate::json;
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// The effort levels `--effort` takes, with the short forms accepted for each.
 const EFFORTS: [(&str, &[&str]); 5] = [
@@ -157,6 +159,22 @@ impl Running {
     pub fn label(&self) -> String {
         format!("{}/{}", self.key, self.effort.as_deref().unwrap_or("?"))
     }
+
+    /// `O5.6/xh`, for a row, where every column is the summary's loss. It is a
+    /// spelling `Spec` reads, so what a row shows is what `taimux model` takes.
+    /// An effort nothing says is left out.
+    pub fn short(&self) -> String {
+        let (family, version) = self.key.split_once('-').unwrap_or((&self.key, ""));
+        let family = FAMILIES
+            .iter()
+            .find(|(_, full)| *full == family)
+            .map_or(family.to_string(), |(letter, _)| letter.to_uppercase());
+        let effort = EFFORTS
+            .iter()
+            .find(|(full, _)| self.effort.as_deref() == Some(full))
+            .map_or(String::new(), |(_, short)| format!("/{}", short[0]));
+        format!("{}{}{}", family, version.replace('-', "."), effort)
+    }
 }
 
 /// The newest model and the newest effort a transcript records, each with when,
@@ -264,8 +282,40 @@ pub fn recorded(text: &str) -> Recorded {
 
 /// `recorded`, from the end of a transcript, reading further back only when the
 /// end holds neither: the steps `turn::last_event_in` takes, for its reasons.
+///
+/// Remembered by length for as long as this process runs, since the list asks
+/// about every session once a second. One idle for hours is not read again, and
+/// one that has grown is read over what was added, which matters most for a
+/// transcript that never says an effort, an older Claude Code's: that one would
+/// be read to its full reach every time.
 fn recorded_in(path: &Path) -> Recorded {
+    static SEEN: Mutex<BTreeMap<PathBuf, (u64, Recorded)>> = Mutex::new(BTreeMap::new());
     let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let before = SEEN
+        .lock()
+        .ok()
+        .and_then(|s| s.get(path).cloned())
+        .filter(|(was, _)| *was <= len);
+    let r = match before {
+        Some((was, r)) if was == len => return r,
+        Some((was, old)) => {
+            // From a little before, for a line that was half written then.
+            let added = crate::turn::read_tail(path, len - was + crate::turn::TAIL);
+            let new = recorded(&added.unwrap_or_default());
+            Recorded {
+                model: new.model.or(old.model),
+                effort: new.effort.or(old.effort),
+            }
+        }
+        None => recorded_from_the_end(path, len),
+    };
+    if let Ok(mut s) = SEEN.lock() {
+        s.insert(path.to_path_buf(), (len, r.clone()));
+    }
+    r
+}
+
+fn recorded_from_the_end(path: &Path, len: u64) -> Recorded {
     let mut r = Recorded::default();
     for max in [crate::turn::TAIL, 1024 * 1024, crate::turn::REACH] {
         r = recorded(&crate::turn::read_tail(path, max).unwrap_or_default());
@@ -560,6 +610,42 @@ mod tests {
         // a full id is passed on as it was typed
         let id = "anthropic/claude-opus-5-6-v1:0";
         assert_eq!(Spec::parse(id).unwrap().id, id);
+    }
+
+    #[test]
+    fn a_row_shows_a_spelling_that_can_be_typed() {
+        for (key, effort, short) in [
+            ("opus-5-6", Some("xhigh"), "O5.6/xh"),
+            ("fable-5-2", Some("max"), "F5.2/mx"),
+            ("opus-5", Some("medium"), "O5/m"),
+            ("haiku-4-5", None, "H4.5"),
+            ("nova-1-0", Some("low"), "nova1.0/l"),
+        ] {
+            let r = on(key, effort);
+            assert_eq!(r.short(), short);
+            let s = Spec::parse(short).unwrap();
+            assert_eq!((s.key.as_str(), s.effort.as_deref()), (key, effort));
+        }
+    }
+
+    /// The second read of a transcript that has grown looks at what was added
+    /// and keeps what it knew, and one replaced by a shorter one is read anew.
+    #[test]
+    fn a_transcript_that_grew_is_read_over_what_was_added() {
+        let dir = std::env::temp_dir().join(format!("taimux-model-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("t.jsonl");
+        let first = format!("{}\n", reply("claude-opus-5-5", "high", T1));
+        std::fs::write(&f, &first).unwrap();
+        assert_eq!(recorded_in(&f), recorded(&first));
+        let more = format!("{first}{}\n", typed("Set effort level to max (this", T2));
+        std::fs::write(&f, &more).unwrap();
+        let r = recorded_in(&f);
+        assert_eq!(r.model.unwrap().0, "claude-opus-5-5");
+        assert_eq!(r.effort.unwrap().0, "max");
+        std::fs::write(&f, "{}\n").unwrap();
+        assert_eq!(recorded_in(&f), Recorded::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Every session on the model gets this string, so a typo is refused rather

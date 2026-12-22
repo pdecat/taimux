@@ -973,10 +973,10 @@ fn sh_quote(s: &str) -> String {
 }
 
 /// How many fields `list` was asked for: the ninth with `taimux list --since`,
-/// the tenth with `--background`. See `panes::wire`.
+/// the tenth with `--background`, the twelfth with `--model`. See `panes::wire`.
 fn fields_asked() -> usize {
     let asked = |flag: &str| std::env::args().skip(2).any(|a| a == flag);
-    taimux_core::panes::wire_fields(asked("--since"), asked("--background"))
+    taimux_core::panes::wire_fields(asked("--since"), asked("--background"), asked("--model"))
 }
 
 /// `list` as asked: the agent rows alone, or with `--panes` every pane on this

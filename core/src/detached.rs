@@ -177,7 +177,7 @@ pub fn detail(job: &str) -> Option<String> {
 
 /// The rows of every active job no pane shows, newest first, in the fields a
 /// pane row has:
-///   `bg:<job> \t <age> \t cwd \t claude \t version \t state \t - \t name \t last \t -`
+///   `bg:<job> \t <age> \t cwd \t claude \t version \t state \t - \t name \t last \t - \t - \t model`
 ///
 /// `shown` holds the job ids the pane scan found on screen somewhere. The age
 /// stands where a pane's label would, as a past row's does, and `last` is when
@@ -200,6 +200,11 @@ pub fn rows(jobs: &[Job], shown: &HashSet<String>, now: i64) -> String {
         } else {
             String::new()
         };
+        // Nor a model, for the same reason.
+        let model = (j.pid > 0)
+            .then(|| crate::model::of_session(&j.transcript()?, j.pid))
+            .flatten()
+            .map_or("-".to_string(), |r| r.short());
         let title = if j.name.is_empty() {
             "(no name)"
         } else {
@@ -208,7 +213,7 @@ pub fn rows(jobs: &[Job], shown: &HashSet<String>, now: i64) -> String {
         out.push((
             last,
             format!(
-                "{}{}\t{}\t{}\tclaude\t{}\t{}\t-\t{}\t{}\t-\n",
+                "{}{}\t{}\t{}\tclaude\t{}\t{}\t-\t{}\t{}\t-\t-\t{}\n",
                 PREFIX,
                 j.id,
                 crate::index::age(last / 1000, now),
@@ -216,7 +221,8 @@ pub fn rows(jobs: &[Job], shown: &HashSet<String>, now: i64) -> String {
                 ver,
                 j.row_state(),
                 title.replace('\t', " "),
-                last
+                last,
+                model
             ),
         ));
     }
@@ -358,7 +364,7 @@ mod tests {
             f[0][8], "2000000",
             "dated by when it started, lacking a transcript"
         );
-        assert_eq!(f[0].len(), 10);
+        assert_eq!(f[0][10..], ["-", "-"], "on no pane, and no worker");
     }
 
     /// What the scan says panes show: a local row's eleventh field, never

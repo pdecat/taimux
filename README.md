@@ -66,6 +66,7 @@ doing. See
 - [Narrow windows](#narrow-windows)
 - [Supported agents](#supported-agents)
 - [Agent version](#agent-version)
+- [Model and effort](#model-and-effort)
 - [Requirements](#requirements)
 - [Install](#install)
   - [From a release, with no toolchain](#from-a-release-with-no-toolchain)
@@ -529,6 +530,23 @@ not be running. Sources 1 and 3 read `/proc`, so on a system without it only
 source 2 can answer. `TAIMUX_VERSIONS=0` turns the whole thing off, and with it
 the [outdated](#sessions-running-outdated-code) stop, which has nothing left to
 compare against.
+
+## Model and effort
+
+Right of the version, a Claude Code row says which model its session is on and at
+which effort: `O5.6/xh` is Opus 5.6 at xhigh, `F5.2` Fable 5.2 at an effort
+nothing says yet. It is what [`taimux model`](#taimux-model) prints and takes,
+read the same way.
+
+It is there **only when there is room**: where the summary would be left with
+fewer than 60 columns beside it, no row has it, and the others are laid out as if
+there were none. That is a matter of the window's width and of how wide the other
+columns are, not of the summaries, so it does not come and go as sessions rename
+themselves. Shown, it is part of the row like the rest: type `o5.5` to list the
+sessions still on that model.
+
+Other agents have none, nor has a [past session](#past-sessions). Another host's
+sessions have it once its taimux knows to send it.
 
 ## Requirements
 
@@ -1826,7 +1844,8 @@ fields it knows and says "its taimux answers in another format" for the rest, so
 said something (what the lists are sorted by date on), only to a picker that asks
 with `list --since`, and the tenth, whether a finished turn left work in flight
 (what the [background stop](#sessions-running-background-work) lists), only to
-one that asks with `--background`. `--panes` is asked the same way, and adds a
+one that asks with `--background`. The [model](#model-and-effort) is the twelfth,
+only with `--model`, after an eleventh that is always `-` there. `--panes` is asked the same way, and adds a
 row for every pane running no agent, for the [every-pane list](#every-pane): a
 picker that predates it would show those rows in every list. A taimux too old to
 know a flag ignores it, and answers the fields it always did: its sessions are

@@ -315,11 +315,12 @@ pub fn with_panes(rows: &str, panes: &[Listed]) -> String {
 
 // ---- moved out of main.rs: composing the rows a pane scan turns into.
 /// The full row the picker consumes:
-///   pane_id \t target \t cwd \t agent \t version \t state \t mode \t title \t last \t bg \t job
+///   pane_id \t target \t cwd \t agent \t version \t state \t mode \t title \t last \t bg \t job \t model
 ///
 /// `job` is the agent view background job the pane shows, or `-`: what the list
 /// of background sessions no pane shows leaves out (see `detached`). It is
-/// this host's alone and `wire` never sends it, since `list` stops at ten.
+/// this host's alone and `wire` never sends it. `model` is the one the session is
+/// on and its effort, `O5.6/xh` (see `model`), or `-`: only claude's is read.
 ///
 /// `last` is when the session last said something, in epoch milliseconds (see
 /// `hook::last_said`), or `-` where nothing tells: only claude reports it, and
@@ -489,6 +490,21 @@ pub fn last_said(
         .or_else(|| hook.map(|e| e.last).filter(|&t| t > 0))
 }
 
+/// The model the session a claude pane shows is on, as a row says it: that of
+/// the process running it, which is not the pane's own when the pane only shows
+/// a session another process runs.
+fn on_model(id: &str, pid: i32, own: Option<&crate::status::Own>) -> Option<String> {
+    let (transcript, pid) = match own.filter(|o| o.via.elsewhere()) {
+        Some(o) => (o.transcript()?, o.pid),
+        None => {
+            let cwd = std::fs::read_link(format!("/proc/{}/cwd", pid)).ok()?;
+            let found = crate::conv::resolve_from_pane(id, &cwd.to_string_lossy(), pid)?;
+            (found.transcript, pid)
+        }
+    };
+    crate::model::of_session(&transcript, pid).map(|r| r.short())
+}
+
 /// The full row for one pane, without its line end, or None when it runs no
 /// agent.
 fn row_of(
@@ -552,14 +568,17 @@ fn row_of(
 
     // The background job the pane shows, for the list of the ones no pane
     // does: a pane attached to one, or left showing it as agent view's client.
-    // Never sent to another host (see `wire`), whose rows end at the tenth.
+    // Never sent to another host: see `wire`.
     let job = own
         .as_ref()
         .filter(|o| o.via.elsewhere() && !o.job.is_empty())
         .map_or("-", |o| o.job.as_str());
+    let model = (agent == "claude" && pid > 0)
+        .then(|| on_model(id, pid, own.as_ref()))
+        .flatten();
 
     Some(format!(
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         id,
         target,
         cwd,
@@ -570,15 +589,18 @@ fn row_of(
         title,
         last,
         bg,
-        job
+        job,
+        model.as_deref().unwrap_or("-")
     ))
 }
 
 /// How many fields `taimux list` sends: the eight every taimux reads, the ninth
-/// for `--since`, and the tenth for `--background`, which brings the ninth with
-/// it since fields are read by position.
-pub fn wire_fields(since: bool, background: bool) -> usize {
-    if background {
+/// for `--since`, the tenth for `--background`, and the twelfth for `--model`.
+/// Each brings the ones before it, since fields are read by position.
+pub fn wire_fields(since: bool, background: bool, model: bool) -> usize {
+    if model {
+        12
+    } else if background {
         10
     } else if since {
         9
@@ -596,10 +618,20 @@ pub fn wire_fields(since: bool, background: bool) -> usize {
 /// every picker that has not upgraded yet. A picker that knows a field asks for
 /// it, and a taimux too old to know the flag ignores it, answering the fields it
 /// always did.
+///
+/// The eleventh, the background job a pane shows, is this host's alone, and a
+/// row long enough to have one goes out with nothing in it. Such a row is filled
+/// out to the length asked for: one held through a restart can be a field short,
+/// having been written down by the build before this one.
 pub fn wire(rows: &str, fields: usize) -> String {
     let mut out = String::with_capacity(rows.len());
     for line in rows.lines() {
-        out.push_str(&line.split('\t').take(fields).collect::<Vec<_>>().join("\t"));
+        let mut f: Vec<&str> = line.split('\t').take(fields).collect();
+        if f.len() > 10 {
+            f[10] = "-";
+            f.resize(fields, "-");
+        }
+        out.push_str(&f.join("\t"));
         out.push('\n');
     }
     out
@@ -837,25 +869,44 @@ mod tests {
     fn the_wire_carries_eight_fields_unless_more_are_asked_for() {
         let rows = "%1\tw:1.1\t/a\tclaude\t2.1\tidle\t-\tsome title\t1700000000000\tbg\n\
                     %2\tw:2.1\t/b\tcodex\t0.9\trun\t-\t\t-\t-\n";
-        let plain = wire(rows, wire_fields(false, false));
+        let plain = wire(rows, wire_fields(false, false, false));
         assert_eq!(
             plain,
             "%1\tw:1.1\t/a\tclaude\t2.1\tidle\t-\tsome title\n\
              %2\tw:2.1\t/b\tcodex\t0.9\trun\t-\t\n"
         );
         assert!(plain.lines().all(|l| l.split('\t').count() == 8));
-        let since = wire(rows, wire_fields(true, false));
+        let since = wire(rows, wire_fields(true, false, false));
         assert_eq!(
             since,
             "%1\tw:1.1\t/a\tclaude\t2.1\tidle\t-\tsome title\t1700000000000\n\
              %2\tw:2.1\t/b\tcodex\t0.9\trun\t-\t\t-\n"
         );
-        assert_eq!(wire(rows, wire_fields(true, true)), rows);
+        assert_eq!(wire(rows, wire_fields(true, true, false)), rows);
         // the tenth brings the ninth with it, being read by position
-        assert_eq!(wire(rows, wire_fields(false, true)), rows);
+        assert_eq!(wire(rows, wire_fields(false, true, false)), rows);
         // rows already in an older shape go through untouched
-        assert_eq!(wire(&plain, wire_fields(true, true)), plain);
-        assert_eq!(wire(&since, wire_fields(true, true)), since);
+        assert_eq!(wire(&plain, wire_fields(true, true, true)), plain);
+        assert_eq!(wire(&since, wire_fields(true, true, true)), since);
+    }
+
+    /// The twelfth goes only to a picker that asks, and the job before it to
+    /// nobody.
+    #[test]
+    fn the_model_is_sent_when_asked_for_and_the_job_never() {
+        let row = "%1\tw:1.1\t/w\tclaude\t2.1\tidle\t-\tt\t5\tbg\td26c9184\tO5.6/xh\n";
+        let ten = "%1\tw:1.1\t/w\tclaude\t2.1\tidle\t-\tt\t5\tbg";
+        assert_eq!(
+            wire(row, wire_fields(true, true, false)),
+            format!("{ten}\n")
+        );
+        let asked = wire_fields(true, true, true);
+        assert_eq!(wire(row, asked), format!("{ten}\t-\tO5.6/xh\n"));
+        // a row held by the build before this one, a field short
+        assert_eq!(
+            wire(&format!("{ten}\td26c9184\n"), asked),
+            format!("{ten}\t-\t-\n")
+        );
     }
 
     fn live(p: &Pane) -> Option<String> {
