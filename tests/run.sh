@@ -2057,6 +2057,27 @@ MOFAKE
   has "…and says which word it was"              "$MOOUT" "xhh"
   morun O5.5/xh -y >/dev/null; r=$?
   eq  "one model alone is refused"               "1" "$r"
+
+  # The picker's front end to it, F12, on a real terminal of its own: the menus
+  # are answered as a hand would, and the last question with a no.
+  motmux new-window "PATH='$MOH/ft:$PATH' TMUXLOG='$MOLOG' MOTTY='$MOTTY' MOCWD='$TMP' HOME='$MOH' \
+    XDG_RUNTIME_DIR='$MOH/run' TAIMUX_REMOTE=0 '$MOBIN' _models; sleep 30" 2>/dev/null
+  mowait() {
+    mon=0
+    while [ "$mon" -lt 100 ]; do
+      motmux capture-pane -p 2>/dev/null | grep -qF -- "$1" && return 0
+      mon=$((mon+1)); sleep 0.05
+    done
+    return 1
+  }
+  mowait "1  opus-5-5/xhigh"; eq "f12 lists the models in use" "0" "$?"
+  motmux send-keys 1
+  mowait "4  opus-5-5/max";   eq "…then where they can go"     "0" "$?"
+  motmux send-keys 4
+  mowait "Move 1 session?";   eq "…then asks, with the plan"   "0" "$?"
+  has "…which names the session" "$(motmux capture-pane -p)" "proj: on a model"
+  motmux send-keys n
+  mowait "Nothing moved.";    eq "…and a no moves nothing"     "0" "$?"
   eq  "nothing was typed into the pane"          "0" "$(grep -c 'send-keys' "$MOLOG")"
 
   motmux kill-server 2>/dev/null

@@ -683,6 +683,7 @@ fn chord_of(code: KeyCode) -> Option<char> {
         KeyCode::F(7) => Some('x'),
         KeyCode::F(9) => Some('u'),
         KeyCode::F(10) => Some('f'),
+        KeyCode::F(12) => Some('e'),
         _ => None,
     }
 }
@@ -727,13 +728,17 @@ fn header(
         // plan it draws, which widens it to every session (see `act::sweep`).
         h.push_str("   f6: hand off   f7: restart   f8: restart outdated (twice: all)");
     }
-    // Last, in key order, so it is the first thing a narrow popup cuts. Bound on
-    // every list, the past one included, as f4 is.
+    // Late, in key order, so it is among the first things a narrow popup cuts.
+    // Bound on every list, the past one included, as f4 is.
     h.push_str(if local {
         "   f10: local only (on)"
     } else {
         "   f10: local only"
     });
+    // Not f11, which is full screen in most terminals.
+    if script {
+        h.push_str("   f12: switch model");
+    }
     // f9 clears the query, and is named where that matters instead: under a
     // query that matches nothing (see `empty_note`). ctrl-u never had a place
     // here either.
@@ -2603,6 +2608,21 @@ pub fn run(src: Source) -> std::io::Result<Outcome> {
                             app.start_refresh();
                         }
                     }
+                    // ctrl-e: move every session on one model to another. About
+                    // the list rather than the row, like f8, and it ends in the
+                    // same detached restarts, so it leaves the same way.
+                    KeyCode::Char('e') if ctrl => {
+                        if let Some(s) = app.src.script.clone() {
+                            guard.suspend();
+                            if let Err(e) = act_child(&s, &["_models"]) {
+                                crate::act::report_failed_child("the model switch", &e);
+                            }
+                            guard.resume();
+                            repaint(&mut term);
+                            app.rebuild();
+                            app.start_refresh();
+                        }
+                    }
                     // Anything else printable joins the query. `!alt` matters as
                     // much as `!ctrl` and was missing: ALT is not CTRL, so every
                     // alt-chord fell in here and TYPED ITS LETTER. Holding alt
@@ -4083,6 +4103,8 @@ mod tests {
         assert!(!bare.contains("resume"));
         assert!(!bare.contains("f3"));
         assert!(header(true, false, false, false, false, false).contains("f7: restart"));
+        assert!(header(true, false, false, false, false, false).ends_with("f12: switch model"));
+        assert!(!bare.contains("f12"));
         assert!(header(false, true, false, false, false, false).contains("enter: switch/resume"));
         assert!(header(false, false, true, true, false, false).contains("(on)"));
         assert!(!header(false, false, true, false, false, false).contains("(on)"));
@@ -4107,6 +4129,7 @@ mod tests {
             (7, 'x'),
             (9, 'u'),
             (10, 'f'),
+            (12, 'e'),
         ];
         for (n, c) in pairs {
             assert_eq!(chord_of(KeyCode::F(n)), Some(c), "f{n}");

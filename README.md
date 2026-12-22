@@ -711,6 +711,7 @@ Inside the picker:
 | `F7` / `Ctrl-x` | restart the highlighted claude session, onto the installed version, even one already on it |
 | `F6` / `Ctrl-o` | [carry this conversation into a different agent](#carrying-a-conversation-into-another-agent) |
 | `F8`           | restart every [outdated](#sessions-running-outdated-code) claude session, after showing the plan and asking, [background sessions no pane shows](#restarting-a-background-session) included. `F8` again on that plan: every session, the up-to-date ones too (see below) |
+| `F12` / `Ctrl-e` | [move every session on one model to another](#taimux-model): asks which, then where to, then shows the plan |
 | `Ctrl-w`       | delete the last word of the query (`Alt-Backspace` too) |
 | `Ctrl-h`       | delete a character, as `Backspace` does |
 | `F9` / `Ctrl-u` | clear the query                |
@@ -2086,6 +2087,13 @@ A model is spelled `O5.6`, `opus-5-6` or `claude-opus-5-6`, and an effort `l`,
 is what a provider with ids of its own needs. An alias such as `opus` is refused,
 since which version it means changes under it. Nothing checks that the model
 exists or that the account has it: the plan shows the id it would use.
+
+**In the picker it is `F12`** (`Ctrl-e`): a menu of the models and efforts in use
+with how many sessions are on each, then one of where they can go, the other
+models in use or with settings in `settings.json`, each session keeping its
+effort, then the same model at the other efforts. `t` types one that is not
+listed. The plan is then drawn and asked about as `F8` draws its own, and the
+restarts run detached the same way.
 
 It is a [restart](#taimux-restart), so everything said there holds: the plan, the
 `Y` default, `--pane`, `--include-busy`, and every guard. A session that is busy,

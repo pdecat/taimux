@@ -40,6 +40,11 @@ const FAMILIES: [(&str, &str); 5] = [
     ("m", "mythos"),
 ];
 
+/// Every effort level, lowest first.
+pub fn efforts() -> impl Iterator<Item = &'static str> {
+    EFFORTS.iter().map(|(full, _)| *full)
+}
+
 fn effort_of(s: &str) -> Option<&'static str> {
     let s = s.trim().to_lowercase();
     EFFORTS
@@ -345,6 +350,26 @@ pub fn running(
 fn configured(settings: &str, id: &str) -> Option<String> {
     let model = json::member(json::member(settings, "modelSettings")?, id)?;
     effort_of(&json::field(&json::top_level(model), "effortLevel")).map(str::to_string)
+}
+
+/// The models a settings file has settings for, by the key they are compared by:
+/// the ones somebody here has used, whether or not a session is on one now.
+fn models_in(settings: &str) -> Vec<String> {
+    let known = json::member(settings, "modelSettings").unwrap_or_default();
+    // Nested values gone, what is quoted is the names.
+    let names = json::top_level(known);
+    names
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .filter_map(key_of)
+        .collect()
+}
+
+/// `models_in`, for the settings Claude Code reads here.
+pub fn models_known() -> Vec<String> {
+    let path = crate::conv::claude_dir().join("settings.json");
+    models_in(&std::fs::read_to_string(path).unwrap_or_default())
 }
 
 /// What the session running as `pid` on this transcript is on.
@@ -657,6 +682,14 @@ mod tests {
                 ..on("opus-5-5", Some("xhigh"))
             })
         );
+    }
+
+    #[test]
+    fn the_models_with_settings_are_named() {
+        let s = r#"{"model":"opus","modelSettings":{"claude-opus-5-5":{"effortLevel":"xhigh"},"claude-fable-5-2":{"x":{"y":1}}}}"#;
+        assert_eq!(models_in(s), ["opus-5-5", "fable-5-2"]);
+        assert!(models_in(r#"{"model":"claude-opus-5-5"}"#).is_empty());
+        assert!(models_in("").is_empty());
     }
 
     #[test]

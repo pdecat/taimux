@@ -941,43 +941,79 @@ fn moves(sw: &Switch, on: Option<&Running>) -> Result<bool, String> {
     }
 }
 
-/// Every claude session here and the model it is on, for `taimux model` with
-/// nothing to switch: which is also what to type to switch it.
-pub fn models(rows: &str, e: &dyn Env) -> String {
-    let line = |id: &str, at: &str, on: Result<Running, String>, title: &str| {
-        let on = on.map_or_else(|why| format!("? ({})", why), |r| r.label());
-        format!("{:<5} {:<14} {:<18} {}\n", id, at, on, title)
+/// A claude session and the model it is on.
+pub struct OnModel {
+    /// Its pane, or the job of a background session no pane shows.
+    pub id: String,
+    pub at: String,
+    /// What it is on, or why nothing says.
+    pub on: Result<Running, String>,
+    pub title: String,
+    /// Not a background session, which a switch cannot move.
+    pub movable: bool,
+}
+
+/// Every claude session here and the model it is on.
+pub fn models(rows: &str, e: &dyn Env) -> Vec<OnModel> {
+    let running = |path: Option<&str>, pid: i32| {
+        e.running(path.unwrap_or_default(), pid)
+            .ok_or_else(|| "no reply yet".to_string())
     };
-    let unsaid = || "no reply yet".to_string();
-    let mut out = String::new();
+    let mut out = Vec::new();
     let mut shown = Vec::new();
     for f in rows.lines().map(|l| l.split('\t').collect::<Vec<_>>()) {
         if f.len() < 7 || f[3] != "claude" {
             continue;
         }
         let pid: i32 = f[4].parse().unwrap_or(0);
+        let away = (pid != 0).then(|| e.elsewhere(f[0], pid)).flatten();
         let on = if pid == 0 {
             Err("no session process found".to_string())
-        } else if let Some(a) = e.elsewhere(f[0], pid) {
+        } else if let Some(a) = &away {
             shown.push(a.pid);
-            e.running(a.transcript.as_deref().unwrap_or_default(), a.pid)
-                .ok_or_else(unsaid)
+            running(a.transcript.as_deref(), a.pid)
         } else {
             let ccwd = e.cwd_of(pid).unwrap_or_else(|| f[2].to_string());
             e.resolve(f[0], &ccwd, f[6], pid).and_then(|t| {
                 let path = t.split_once('\t').map_or(t.as_str(), |(p, _)| p);
-                e.running(path, pid).ok_or_else(unsaid)
+                running(Some(path), pid)
             })
         };
-        out.push_str(&line(f[0], f[1], on, f[6]));
+        out.push(OnModel {
+            id: f[0].to_string(),
+            at: f[1].to_string(),
+            on,
+            title: f[6].to_string(),
+            movable: away.is_none(),
+        });
     }
     for b in e.background() {
         if !shown.contains(&b.pid) {
-            let on = e.running(b.transcript.as_deref().unwrap_or_default(), b.pid);
-            out.push_str(&line(&b.id, "background", on.ok_or_else(unsaid), &b.name));
+            out.push(OnModel {
+                on: running(b.transcript.as_deref(), b.pid),
+                id: b.id,
+                at: "background".to_string(),
+                title: b.name,
+                movable: false,
+            });
         }
     }
     out
+}
+
+/// `models`, as `taimux model` with nothing to switch prints it: which is also
+/// what to type to switch it.
+pub fn render_models(sessions: &[OnModel]) -> String {
+    sessions
+        .iter()
+        .map(|s| {
+            let on = match &s.on {
+                Ok(r) => r.label(),
+                Err(why) => format!("? ({})", why),
+            };
+            format!("{:<5} {:<14} {:<18} {}\n", s.id, s.at, on, s.title)
+        })
+        .collect()
 }
 
 /// Whether a background session no pane shows can be respawned, with the
@@ -2358,7 +2394,12 @@ mod plan_tests {
         assert!(p.skipped[1].starts_with("bbbb2222 background"));
         assert!(p.skipped.iter().all(|s| s.contains("takes no model")));
 
-        let list = models(ROWS, &e);
+        let all = models(ROWS, &e);
+        assert_eq!(
+            all.iter().map(|s| s.movable).collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        let list = render_models(&all);
         assert_eq!(list.lines().count(), 3, "{list}");
         assert!(list.contains("%2    w:2.1          opus-5-6/xhigh     proj: the current one"));
         assert!(list.contains("bbbb2222 background"), "{list}");

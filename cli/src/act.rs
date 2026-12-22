@@ -1,7 +1,8 @@
-//! The two keys that act rather than navigate: ctrl-x on a row, f8 on the list.
+//! The keys that act rather than navigate: ctrl-x on a row, f8 and ctrl-e on the
+//! list, and ctrl-o, which hands a conversation over.
 //!
-//! Both own the whole screen for as long as they are up, because the picker has
-//! just handed it over, and both END in a detached restart: a restart waits up to
+//! Each owns the whole screen for as long as it is up, because the picker has
+//! just handed it over, and the first three END in a detached restart: a restart waits up to
 //! twelve seconds for a session to exit and then polls for it to come back, so
 //! run inline it would freeze the popup for half a minute.
 //!
@@ -12,6 +13,7 @@
 use std::io::{Read, Write};
 
 use crate::{remote, restart};
+use taimux_core::model::{self, Spec};
 
 /// Own the screen the picker just handed over.
 fn clear(out: &mut impl Write) {
@@ -274,13 +276,18 @@ fn restart_args(pane: &str, flags: &[&str]) -> Vec<String> {
 }
 
 pub fn restart_detached(exe: &str, pane: &str, flags: &[&str]) {
-    let log = taimux_core::paths::runtime_dir().join("restart.log");
     note(match pane {
         "" if flags.contains(&"--include-current") => "all panes",
         "" => "all outdated panes",
         p => p,
     });
-    let args = restart_args(pane, flags);
+    run_detached(exe, &restart_args(pane, flags));
+}
+
+/// Run ourselves with these arguments, out of the popup's life and writing to
+/// the restart log.
+fn run_detached(exe: &str, args: &[String]) {
+    let log = taimux_core::paths::runtime_dir().join("restart.log");
     let Ok(out) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -295,7 +302,7 @@ pub fn restart_detached(exe: &str, pane: &str, flags: &[&str]) {
     // where there is none: a restart that dies with the popup is still better
     // than no restart, and the log says which happened.
     let spawned = detached(
-        std::process::Command::new("setsid").arg(exe).args(&args),
+        std::process::Command::new("setsid").arg(exe).args(args),
         out2,
         err,
     )
@@ -309,7 +316,7 @@ pub fn restart_detached(exe: &str, pane: &str, flags: &[&str]) {
             return;
         };
         let Ok(err2) = out3.try_clone() else { return };
-        let _ = detached(std::process::Command::new(exe).args(&args), out3, err2).spawn();
+        let _ = detached(std::process::Command::new(exe).args(args), out3, err2).spawn();
     }
 }
 
@@ -586,15 +593,7 @@ pub fn sweep(exe: &str) {
             return;
         };
 
-        for l in plan_panes(&plan) {
-            println!("{}", l);
-        }
-        if !skipped.is_empty() {
-            println!("\n  Left alone, each for its reason:");
-            for l in &skipped {
-                println!("{}", l);
-            }
-        }
+        print_plan(&plan);
         println!(
             "\n  {}",
             if all {
@@ -663,14 +662,33 @@ pub fn sweep(exe: &str) {
     }
 }
 
+/// The panes a plan would restart, then what it leaves alone and why.
+fn print_plan(plan: &str) {
+    for l in plan_panes(plan) {
+        println!("{}", l);
+    }
+    let skipped = plan_skipped(plan);
+    if !skipped.is_empty() {
+        println!("\n  Left alone, each for its reason:");
+        for l in skipped {
+            println!("{}", l);
+        }
+    }
+}
+
+/// `taimux restart`'s plan: see `asked`.
+fn plan_of(exe: &str, args: &[&str]) -> String {
+    asked(exe, "restart", args)
+}
+
 /// A plan, as text, by asking ourselves for one.
 ///
 /// A subprocess rather than a direct call, and that is not laziness: the plan has
 /// to be the SAME text the reader would get from `taimux restart -n`, and the
 /// only way to be sure of that is to run it.
-fn plan_of(exe: &str, args: &[&str]) -> String {
+fn asked(exe: &str, command: &str, args: &[&str]) -> String {
     std::process::Command::new(exe)
-        .arg("restart")
+        .arg(command)
         .args(args)
         .output()
         .map(|o| {
@@ -680,7 +698,218 @@ fn plan_of(exe: &str, args: &[&str]) -> String {
         })
         // Said rather than swallowed: an empty plan reads as "nothing about
         // this pane", and the reason it is empty is the cause to show.
-        .unwrap_or_else(|e| format!("could not run `{} restart`: {}", exe, e))
+        .unwrap_or_else(|e| format!("could not run `{} {}`: {}", exe, command, e))
+}
+
+// ── ctrl-e: move every session on one model to another ──────────────────────
+
+/// A line of one of ctrl-e's two menus: what `taimux model` is given for it, and
+/// what it says beside it.
+type Choice = (String, String);
+
+fn sessions(n: usize) -> String {
+    format!("{} session{}", n, if n == 1 { "" } else { "s" })
+}
+
+/// What there is to move off: each model and effort in use, the most used
+/// first, and a model at any effort where its sessions are at several, or at one
+/// nothing says, which only naming the model alone can reach.
+fn model_froms(all: &[restart::OnModel]) -> Vec<Choice> {
+    let mut by_key: Vec<(&str, Vec<Option<&str>>)> = Vec::new();
+    for r in all.iter().filter(|s| s.movable).flat_map(|s| &s.on) {
+        let effort = r.effort.as_deref();
+        match by_key.iter_mut().find(|(k, _)| *k == r.key) {
+            Some((_, at)) => at.push(effort),
+            None => by_key.push((&r.key, vec![effort])),
+        }
+    }
+    by_key.sort_by_key(|(k, at)| (std::cmp::Reverse(at.len()), *k));
+    let mut out = Vec::new();
+    for (key, at) in by_key {
+        let mut said = 0;
+        for e in model::efforts() {
+            let n = at.iter().filter(|a| **a == Some(e)).count();
+            if n > 0 {
+                said += 1;
+                out.push((format!("{}/{}", key, e), sessions(n)));
+            }
+        }
+        if said != 1 || at.contains(&None) {
+            out.push((
+                key.to_string(),
+                format!("{}, at any effort", sessions(at.len())),
+            ));
+        }
+    }
+    out.truncate(9);
+    out
+}
+
+/// Where they can go: the other models in use or with settings here, its own
+/// family first and newest first, each session keeping its effort, then the
+/// same model at the other efforts. Nine at most, one for each digit.
+fn model_tos(from: &Spec, known: &[String]) -> Vec<Choice> {
+    let family = |k: &str| k.split('-').next().unwrap_or_default().to_string();
+    let mut keys: Vec<&String> = known.iter().filter(|k| **k != from.key).collect();
+    keys.sort_by_key(|k| {
+        (
+            family(k) != family(&from.key),
+            std::cmp::Reverse(k.as_str()),
+        )
+    });
+    keys.dedup();
+    let mut out: Vec<Choice> = keys
+        .into_iter()
+        .take(4)
+        .map(|k| (k.clone(), "each at the effort it is at".to_string()))
+        .collect();
+    out.extend(
+        model::efforts()
+            .filter(|e| from.effort.as_deref() != Some(e))
+            .map(|e| {
+                (
+                    format!("{}/{}", from.key, e),
+                    "the effort alone".to_string(),
+                )
+            }),
+    );
+    out
+}
+
+/// Print a menu, numbered.
+fn print_menu(entries: &[Choice]) {
+    for (i, (spec, note)) in entries.iter().enumerate() {
+        println!(
+            "    \x1b[1m{}\x1b[0m  {:<18} \x1b[90m{}\x1b[0m",
+            i + 1,
+            spec,
+            note
+        );
+    }
+}
+
+/// The entry a key picks, by its number or the function key of that number, as
+/// on the ctrl-o menu.
+fn picked<'a>(p: &Pressed, entries: &'a [Choice]) -> Option<&'a str> {
+    let n = match p {
+        Pressed::Key(c) => c.to_digit(10)? as usize,
+        Pressed::F(n) => *n as usize,
+        Pressed::Unreadable => return None,
+    };
+    entries.get(n.checked_sub(1)?).map(|(s, _)| s.as_str())
+}
+
+/// A line typed at the terminal, `None` when there is none to read or it is
+/// empty.
+fn typed_line() -> Option<String> {
+    use std::io::BufRead;
+    let tty = std::fs::File::open("/dev/tty").ok()?;
+    let mut line = String::new();
+    std::io::BufReader::new(tty).read_line(&mut line).ok()?;
+    Some(line.trim().to_string()).filter(|l| !l.is_empty())
+}
+
+/// ctrl-e: move every session on one model to another, asking which, then
+/// where to, then showing the plan `taimux model` makes of it, as f8 does.
+pub fn switch_models(exe: &str) {
+    let mut out = std::io::stdout();
+    let env = restart::Live {
+        versions_dir: restart::versions_dir(),
+    };
+    let all = restart::models(&taimux_core::panes::agent_rows(), &env);
+    let froms = model_froms(&all);
+    clear(&mut out);
+    if froms.is_empty() {
+        println!("\x1b[1mtaimux: no session to move to another model\x1b[0m\n");
+        println!("  No claude session in a pane here says which model it is on. One");
+        println!("  does from its first reply.\n");
+        any_key();
+        return;
+    }
+    println!("\x1b[1mtaimux: move every session on which model?\x1b[0m\n");
+    print_menu(&froms);
+    println!("\n  F1, F2 and so on pick them too. Anything else cancels.");
+    let _ = out.flush();
+    let k = read_one_key();
+    if let Pressed::Unreadable = k {
+        println!("\r\n  (no readable terminal to ask on)");
+        return;
+    }
+    let Some(from) = picked(&k, &froms) else {
+        return;
+    };
+    // Every entry is one this file spelled, so it parses.
+    let Ok(spec) = Spec::parse(from) else {
+        return;
+    };
+
+    let mut known = model::models_known();
+    known.extend(all.iter().flat_map(|s| &s.on).map(|r| r.key.clone()));
+    let tos = model_tos(&spec, &known);
+    clear(&mut out);
+    println!("\x1b[1mtaimux: move {} to which?\x1b[0m\n", from);
+    print_menu(&tos);
+    println!("    \x1b[1mt\x1b[0m  type another");
+    println!("\n  F1, F2 and so on pick them too. Anything else cancels.");
+    let _ = out.flush();
+    let k = read_one_key();
+    let to = match &k {
+        Pressed::Key('t') => {
+            print!("\n  A model, with an effort or not, as in O5.6/xh: ");
+            let _ = out.flush();
+            typed_line()
+        }
+        k => picked(k, &tos).map(str::to_string),
+    };
+    let Some(to) = to else {
+        return;
+    };
+
+    // Planning looks at every session, and the menu would otherwise sit there
+    // looking like the key did nothing.
+    println!("\n  planning…");
+    let _ = out.flush();
+    let plan = asked(exe, "model", &[from, &to, "-n"]);
+    clear(&mut out);
+    println!("\x1b[1mtaimux: move {} to {}\x1b[0m\n", from, to);
+    let Some(n) = count_in(&plan, "to restart (").filter(|n| *n >= 1) else {
+        if plan.contains("nothing to restart.") {
+            println!("Nothing to move.");
+            print_plan(&plan);
+        } else {
+            // No plan came out: a model not understood, for one, and the words
+            // that say so are the ones to show.
+            for l in unexplained(&plan) {
+                println!("  {}", l);
+            }
+        }
+        println!();
+        any_key();
+        return;
+    };
+    print_plan(&plan);
+    println!("\n  Each one re-reads its whole conversation, uncached, on its next turn.");
+    print!("\n\x1b[1mMove {}?\x1b[0m [Y/n] ", sessions(n));
+    let _ = out.flush();
+    let k = read_one_key();
+    if let Pressed::Unreadable = k {
+        print!("\r\n  (no readable terminal to answer on, so nothing was moved)");
+    }
+    println!();
+    if !matches!(k, Pressed::Key(c) if restart::confirm_yes(&c.to_string())) {
+        println!("\nNothing moved.");
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        return;
+    }
+    note(&format!("model {} to {}: {}", from, to, sessions(n)));
+    run_detached(exe, &["model", from, &to, "-y"].map(String::from));
+    println!(
+        "\nStarted, detached. Watch the rows marked ↻, or read\n{}",
+        taimux_core::paths::runtime_dir()
+            .join("restart.log")
+            .display()
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1200));
 }
 
 // ── ctrl-o: carry a conversation into a different agent ─────────────────────
@@ -1302,5 +1531,106 @@ mod tests {
             [("claude", Way::Whole)]
         );
         assert!(menu("claude", &[], true, false).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod model_menu_tests {
+    use super::*;
+
+    fn on(key: &str, effort: Option<&str>, movable: bool) -> restart::OnModel {
+        restart::OnModel {
+            id: "%1".into(),
+            at: "w:1.1".into(),
+            on: Ok(model::Running {
+                id: format!("claude-{key}"),
+                key: key.into(),
+                effort: effort.map(str::to_string),
+                configured: None,
+            }),
+            title: String::new(),
+            movable,
+        }
+    }
+
+    fn specs(c: &[Choice]) -> Vec<&str> {
+        c.iter().map(|(s, _)| s.as_str()).collect()
+    }
+
+    /// Only what a switch would act on, and every entry one `taimux model`
+    /// takes, the sessions at an effort nothing says included.
+    #[test]
+    fn the_models_to_move_off_are_the_ones_in_use() {
+        let mut all = vec![
+            on("fable-5-2", Some("high"), true),
+            on("opus-5-5", Some("xhigh"), true),
+            on("opus-5-5", Some("xhigh"), true),
+            on("haiku-5-5", Some("low"), false), // a background session
+        ];
+        all.push(restart::OnModel {
+            on: Err("no reply yet".into()),
+            ..on("x", None, true)
+        });
+        let c = model_froms(&all);
+        assert_eq!(specs(&c), ["opus-5-5/xhigh", "fable-5-2/high"]);
+        assert_eq!(c[0].1, "2 sessions");
+        assert_eq!(c[1].1, "1 session");
+
+        // at two efforts, or at one nothing says: the model alone reaches all
+        all.push(on("opus-5-5", Some("max"), true));
+        all.push(on("fable-5-2", None, true));
+        let c = model_froms(&all);
+        assert_eq!(
+            specs(&c),
+            [
+                "opus-5-5/xhigh",
+                "opus-5-5/max",
+                "opus-5-5",
+                "fable-5-2/high",
+                "fable-5-2"
+            ]
+        );
+        assert_eq!(c[2].1, "3 sessions, at any effort");
+        assert!(specs(&c).iter().all(|s| Spec::parse(s).is_ok()));
+        assert!(model_froms(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_models_to_move_to_are_the_others_then_the_other_efforts() {
+        let known: Vec<String> = ["fable-5-2", "opus-5", "opus-5-5", "opus-5-6", "opus-5-6"]
+            .map(String::from)
+            .to_vec();
+        let c = model_tos(&Spec::parse("opus-5-5/xhigh").unwrap(), &known);
+        assert_eq!(
+            specs(&c),
+            [
+                "opus-5-6",
+                "opus-5",
+                "fable-5-2",
+                "opus-5-5/low",
+                "opus-5-5/medium",
+                "opus-5-5/high",
+                "opus-5-5/max"
+            ]
+        );
+        // never more than there are digits for
+        let many: Vec<String> = (1..9).map(|n| format!("opus-4-{n}")).collect();
+        assert_eq!(model_tos(&Spec::parse("opus-5-5").unwrap(), &many).len(), 9);
+    }
+
+    #[test]
+    fn a_menu_is_answered_by_number_or_function_key() {
+        let c: Vec<Choice> = ["a", "b"].map(|s| (s.to_string(), String::new())).to_vec();
+        assert_eq!(picked(&Pressed::Key('2'), &c), Some("b"));
+        assert_eq!(picked(&Pressed::F(1), &c), Some("a"));
+        for p in [
+            Pressed::Key('0'),
+            Pressed::Key('3'),
+            Pressed::Key('\r'),
+            Pressed::Key('\u{1b}'),
+            Pressed::Unreadable,
+        ] {
+            assert_eq!(picked(&p, &c), None);
+        }
     }
 }

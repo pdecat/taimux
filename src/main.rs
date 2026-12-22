@@ -321,10 +321,8 @@ fn model_main(a: &[String]) -> i32 {
             let env = taimux_cli::restart::Live {
                 versions_dir: taimux_cli::restart::versions_dir(),
             };
-            print!(
-                "{}",
-                taimux_cli::restart::models(&taimux_core::panes::agent_rows(), &env)
-            );
+            let all = taimux_cli::restart::models(&taimux_core::panes::agent_rows(), &env);
+            print!("{}", taimux_cli::restart::render_models(&all));
             return 0;
         }
         [from, to] => (Spec::parse(from), Spec::parse(to)),
@@ -1776,6 +1774,10 @@ fn main() {
         }
         "_sweep" => {
             taimux_cli::act::sweep(&self_exe());
+            0
+        }
+        "_models" => {
+            taimux_cli::act::switch_models(&self_exe());
             0
         }
         "_handoff" => {
