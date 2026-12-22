@@ -7,6 +7,7 @@
 pub mod act;
 pub mod ansi;
 pub mod install;
+mod menu;
 pub mod remote;
 pub mod restart;
 pub mod resurrect;

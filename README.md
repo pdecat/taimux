@@ -742,8 +742,11 @@ drive the picker. A client such as ConnectBot keeps `F1` to `F12`, the arrows,
 `Tab`, `Enter` and `Esc` on a key bar of its own, and the soft keyboard covers
 half the popup. Each function key is an alias of the chord beside it, not a
 second binding of the same action, so the two cannot drift apart, and the
-header names the function keys. The `Ctrl-o` menu takes `F1`, `F2` and so on for
-its entries as well as their numbers. In a popup every function key reaches the
+header names the function keys, in the longest wording that fits the popup: a
+word for each below about 155 columns, all of them down to about 125, and as many
+as there is room for under that. The `Ctrl-o` and
+`Ctrl-e` menus are moved in with the arrows and `Enter`, and take `F1`, `F2` and
+so on for their entries as well as their numbers. In a popup every function key reaches the
 picker, even one your tmux binds in the root table, since tmux hands a popup all
 of its keys. A picker run inline in a pane loses any your tmux binds, `F1` first.
 
@@ -2108,11 +2111,24 @@ since which version it means changes under it. Nothing checks that the model
 exists or that the account has it: the plan shows the id it would use.
 
 **In the picker it is `F12`** (`Ctrl-e`): a menu of the models and efforts in use
-with how many sessions are on each, then one of where they can go, the other
-models in use or with settings in `settings.json`, each session keeping its
-effort, then the same model at the other efforts. `t` types one that is not
-listed. The plan is then drawn and asked about as `F8` draws its own, and the
-restarts run detached the same way.
+with how many sessions are on each, then one of where they can go. `↑` and `↓`
+move, `Enter` picks, and in the second `←` and `→` go through the efforts of the
+model highlighted:
+
+```
+taimux: move opus-5-5/xhigh to which?
+
+  ▶ 1  opus-5-6           same effort ›
+    2  fable-5-2          same effort
+    3  opus-5-5           max
+    t  type another
+```
+
+It lists the other models in use or with settings in `settings.json`, each
+starting at the effort its sessions are at already, then the model they are on,
+for its effort alone. `t` types one that is not listed. A number or its function
+key picks a line outright, at the effort it shows. The plan is then drawn and
+asked about as `F8` draws its own, and the restarts run detached the same way.
 
 It is a [restart](#taimux-restart), so everything said there holds: the plan, the
 `Y` default, `--pane`, `--include-busy`, and every guard. A session that is busy,

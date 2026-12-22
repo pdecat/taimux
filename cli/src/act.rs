@@ -12,6 +12,7 @@
 
 use std::io::{Read, Write};
 
+use crate::menu::{digit, Answer as Asked, Line, Menu};
 use crate::{remote, restart};
 use taimux_core::model::{self, Spec};
 
@@ -27,7 +28,7 @@ fn clear(out: &mut impl Write) {
 /// key that was pressed: with no readable `/dev/tty` the read returns at once,
 /// `any_key` returns at once, and the caller's `resume()` wipes the screen in
 /// the same breath. Nothing anywhere said the pause had not happened.
-enum Pressed {
+pub(crate) enum Pressed {
     Key(char),
     /// A function key, by its number. Separate from `Key`, since it arrives as
     /// an escape sequence whose first byte is ESC, which every prompt here
@@ -79,7 +80,7 @@ fn read_one_key() -> Pressed {
 /// its first byte, as it always was. A sequence that is not a function key
 /// (an arrow) therefore still reads as ESC, which every prompt here treats as
 /// "cancel".
-fn decode_key(bytes: &[u8]) -> Pressed {
+pub(crate) fn decode_key(bytes: &[u8]) -> Pressed {
     match function_key(bytes) {
         Some(n) => Pressed::F(n),
         None => Pressed::Key(bytes[0] as char),
@@ -703,10 +704,6 @@ fn asked(exe: &str, command: &str, args: &[&str]) -> String {
 
 // ── ctrl-e: move every session on one model to another ──────────────────────
 
-/// A line of one of ctrl-e's two menus: what `taimux model` is given for it, and
-/// what it says beside it.
-type Choice = (String, String);
-
 fn sessions(n: usize) -> String {
     format!("{} session{}", n, if n == 1 { "" } else { "s" })
 }
@@ -714,7 +711,7 @@ fn sessions(n: usize) -> String {
 /// What there is to move off: each model and effort in use, the most used
 /// first, and a model at any effort where its sessions are at several, or at one
 /// nothing says, which only naming the model alone can reach.
-fn model_froms(all: &[restart::OnModel]) -> Vec<Choice> {
+fn model_froms(all: &[restart::OnModel]) -> Vec<Line> {
     let mut by_key: Vec<(&str, Vec<Option<&str>>)> = Vec::new();
     for r in all.iter().filter(|s| s.movable).flat_map(|s| &s.on) {
         let effort = r.effort.as_deref();
@@ -724,21 +721,22 @@ fn model_froms(all: &[restart::OnModel]) -> Vec<Choice> {
         }
     }
     by_key.sort_by_key(|(k, at)| (std::cmp::Reverse(at.len()), *k));
-    let mut out = Vec::new();
+    let mut out: Vec<Line> = Vec::new();
+    let mut add = |spec: &str, note: &str| {
+        let key = digit(out.len());
+        out.push(Line::new(key, spec, spec, note));
+    };
     for (key, at) in by_key {
         let mut said = 0;
         for e in model::efforts() {
             let n = at.iter().filter(|a| **a == Some(e)).count();
             if n > 0 {
                 said += 1;
-                out.push((format!("{}/{}", key, e), sessions(n)));
+                add(&format!("{}/{}", key, e), &sessions(n));
             }
         }
         if said != 1 || at.contains(&None) {
-            out.push((
-                key.to_string(),
-                format!("{}, at any effort", sessions(at.len())),
-            ));
+            add(key, &format!("{}, at any effort", sessions(at.len())));
         }
     }
     out.truncate(9);
@@ -746,9 +744,10 @@ fn model_froms(all: &[restart::OnModel]) -> Vec<Choice> {
 }
 
 /// Where they can go: the other models in use or with settings here, its own
-/// family first and newest first, each session keeping its effort, then the
-/// same model at the other efforts. Nine at most, one for each digit.
-fn model_tos(from: &Spec, known: &[String]) -> Vec<Choice> {
+/// family first and newest first, then the same model, for its effort alone.
+/// Each offers the efforts: the others start at the one a session is at already,
+/// and the same model at the next one up, that being the only way it can change.
+fn model_tos(from: &Spec, known: &[String]) -> Vec<Line> {
     let family = |k: &str| k.split('-').next().unwrap_or_default().to_string();
     let mut keys: Vec<&String> = known.iter().filter(|k| **k != from.key).collect();
     keys.sort_by_key(|k| {
@@ -758,45 +757,44 @@ fn model_tos(from: &Spec, known: &[String]) -> Vec<Choice> {
         )
     });
     keys.dedup();
-    let mut out: Vec<Choice> = keys
-        .into_iter()
-        .take(4)
-        .map(|k| (k.clone(), "each at the effort it is at".to_string()))
+    keys.truncate(8); // nine digits, and the last line is the model they are on
+    let at = |key: &str, e: &str| (format!("{}/{}", key, e), e.to_string());
+    let mut out = Vec::new();
+    for k in keys {
+        let mut l = Line::new(digit(out.len()), k, k, "same effort");
+        l.offers.extend(model::efforts().map(|e| at(k, e)));
+        out.push(l);
+    }
+    let now = model::efforts().position(|e| from.effort.as_deref() == Some(e));
+    let offers: Vec<_> = model::efforts()
+        .enumerate()
+        .filter(|(i, _)| now != Some(*i))
+        .map(|(_, e)| at(&from.key, e))
         .collect();
-    out.extend(
-        model::efforts()
-            .filter(|e| from.effort.as_deref() != Some(e))
-            .map(|e| {
-                (
-                    format!("{}/{}", from.key, e),
-                    "the effort alone".to_string(),
-                )
-            }),
-    );
+    out.push(Line {
+        key: digit(out.len()),
+        name: from.key.clone(),
+        at: now.unwrap_or(1).min(offers.len() - 1),
+        offers,
+    });
     out
 }
 
-/// Print a menu, numbered.
-fn print_menu(entries: &[Choice]) {
-    for (i, (spec, note)) in entries.iter().enumerate() {
-        println!(
-            "    \x1b[1m{}\x1b[0m  {:<18} \x1b[90m{}\x1b[0m",
-            i + 1,
-            spec,
-            note
-        );
-    }
-}
+/// What a menu with nothing to choose within a line says under it.
+const PICK_ONE: &str =
+    "  ↑ ↓ and Enter pick one, or its number, or its\n  function key. Anything else cancels.";
 
-/// The entry a key picks, by its number or the function key of that number, as
-/// on the ctrl-o menu.
-fn picked<'a>(p: &Pressed, entries: &'a [Choice]) -> Option<&'a str> {
-    let n = match p {
-        Pressed::Key(c) => c.to_digit(10)? as usize,
-        Pressed::F(n) => *n as usize,
-        Pressed::Unreadable => return None,
-    };
-    entries.get(n.checked_sub(1)?).map(|(s, _)| s.as_str())
+/// See a menu answered: the value picked, or `None` to go back to the picker,
+/// having said so where there was no terminal to ask on.
+fn choose(mut m: Menu) -> Option<String> {
+    match m.ask() {
+        Asked::Picked(v) => Some(v),
+        Asked::Cancelled => None,
+        Asked::Unreadable => {
+            println!("\r\n  (no readable terminal to ask on)");
+            None
+        }
+    }
 }
 
 /// A line typed at the terminal, `None` when there is none to read or it is
@@ -826,50 +824,54 @@ pub fn switch_models(exe: &str) {
         any_key();
         return;
     }
-    println!("\x1b[1mtaimux: move every session on which model?\x1b[0m\n");
-    print_menu(&froms);
-    println!("\n  F1, F2 and so on pick them too. Anything else cancels.");
-    let _ = out.flush();
-    let k = read_one_key();
-    if let Pressed::Unreadable = k {
-        println!("\r\n  (no readable terminal to ask on)");
-        return;
-    }
-    let Some(from) = picked(&k, &froms) else {
+    let ask = |title: String, lines: Vec<Line>, footer: &str| {
+        choose(Menu {
+            title,
+            intro: String::new(),
+            lines,
+            footer: footer.to_string(),
+            on: 0,
+        })
+    };
+    let Some(from) = ask(
+        "taimux: move every session on which model?".into(),
+        froms,
+        PICK_ONE,
+    ) else {
         return;
     };
-    // Every entry is one this file spelled, so it parses.
-    let Ok(spec) = Spec::parse(from) else {
+    // Every line is one this file spelled, so it parses.
+    let Ok(spec) = Spec::parse(&from) else {
         return;
     };
 
     let mut known = model::models_known();
     known.extend(all.iter().flat_map(|s| &s.on).map(|r| r.key.clone()));
-    let tos = model_tos(&spec, &known);
+    let mut tos = model_tos(&spec, &known);
+    // Its value is empty, which no model's is.
+    tos.push(Line::new('t', "type another", "", ""));
     clear(&mut out);
-    println!("\x1b[1mtaimux: move {} to which?\x1b[0m\n", from);
-    print_menu(&tos);
-    println!("    \x1b[1mt\x1b[0m  type another");
-    println!("\n  F1, F2 and so on pick them too. Anything else cancels.");
-    let _ = out.flush();
-    let k = read_one_key();
-    let to = match &k {
-        Pressed::Key('t') => {
-            print!("\n  A model, with an effort or not, as in O5.6/xh: ");
-            let _ = out.flush();
-            typed_line()
-        }
-        k => picked(k, &tos).map(str::to_string),
-    };
-    let Some(to) = to else {
+    let Some(mut to) = ask(
+        format!("taimux: move {} to which?", from),
+        tos,
+        "  ↑ ↓ model, ← → effort, Enter picks. So does a\n  number or its function key. Anything else cancels.",
+    ) else {
         return;
     };
+    if to.is_empty() {
+        print!("\n  A model, with an effort or not, as in O5.6/xh: ");
+        let _ = out.flush();
+        let Some(line) = typed_line() else {
+            return;
+        };
+        to = line;
+    }
 
     // Planning looks at every session, and the menu would otherwise sit there
     // looking like the key did nothing.
     println!("\n  planning…");
     let _ = out.flush();
-    let plan = asked(exe, "model", &[from, &to, "-n"]);
+    let plan = asked(exe, "model", &[&from, &to, "-n"]);
     clear(&mut out);
     println!("\x1b[1mtaimux: move {} to {}\x1b[0m\n", from, to);
     let Some(n) = count_in(&plan, "to restart (").filter(|n| *n >= 1) else {
@@ -902,7 +904,7 @@ pub fn switch_models(exe: &str) {
         return;
     }
     note(&format!("model {} to {}: {}", from, to, sessions(n)));
-    run_detached(exe, &["model", from, &to, "-y"].map(String::from));
+    run_detached(exe, &["model", &from, &to, "-y"].map(String::from));
     println!(
         "\nStarted, detached. Watch the rows marked ↻, or read\n{}",
         taimux_core::paths::runtime_dir()
@@ -1128,48 +1130,39 @@ pub fn handoff_one(pane: &str) {
     } else {
         &meta.title
     };
-    println!(
-        "\x1b[1mtaimux: continue this {} conversation\x1b[0m\n",
-        taimux_core::handoff::display_name(&from)
-    );
-    println!("  \x1b[1;36m{}\x1b[0m", title);
-    println!(
-        "  \x1b[90m{}\x1b[0m\n",
-        if meta.cwd.is_empty() { "?" } else { &meta.cwd }
-    );
-    if entries.iter().any(|(_, w)| *w != Way::Prompt) {
-        println!("  Through atuin, the whole conversation goes over, tool calls and");
-        println!("  all. A prompt carries the task, the repository's state and the");
-        println!("  last few turns, and points at the transcript for the rest.\n");
-    } else {
-        println!("  The prompt carries the task, the repository's state and the last");
-        println!("  few turns, and points at the transcript for the rest.\n");
-    }
-    for (i, (t, way)) in entries.iter().enumerate() {
-        println!(
-            "    \x1b[1m{}\x1b[0m  {:<12} \x1b[90m{}\x1b[0m",
-            i + 1,
-            taimux_core::handoff::display_name(t),
-            way.says(*t == from)
-        );
-    }
-    println!("\n  F1, F2 and so on pick them too. Anything else cancels.");
-    let _ = out.flush();
-
-    let n = match read_one_key() {
-        Pressed::Key(c) => c.to_digit(10),
-        // The function key of the same number, so the menu can be answered from
-        // a phone's key bar with the keyboard down, as the picker that opened
-        // it can be.
-        Pressed::F(n) => Some(n as u32),
-        Pressed::Unreadable => {
-            println!("\r\n  (no readable terminal to ask on)");
-            return;
+    let intro = format!(
+        "  \x1b[1;36m{}\x1b[0m\n  \x1b[90m{}\x1b[0m\n\n{}",
+        title,
+        if meta.cwd.is_empty() { "?" } else { &meta.cwd },
+        if entries.iter().any(|(_, w)| *w != Way::Prompt) {
+            "  Through atuin, the whole conversation goes over, tool calls and\n  \
+             all. A prompt carries the task, the repository's state and the\n  \
+             last few turns, and points at the transcript for the rest."
+        } else {
+            "  The prompt carries the task, the repository's state and the last\n  \
+             few turns, and points at the transcript for the rest."
         }
-    };
-    let Some((target, way)) = n.and_then(|n| entries.get((n as usize).wrapping_sub(1)).copied())
+    );
+    // Each line's value is its place in `entries`.
+    let lines = entries.iter().enumerate().map(|(i, (t, way))| {
+        let name = taimux_core::handoff::display_name(t);
+        Line::new(digit(i), name, &i.to_string(), way.says(*t == from))
+    });
+    let picked = choose(Menu {
+        title: format!(
+            "taimux: continue this {} conversation",
+            taimux_core::handoff::display_name(&from)
+        ),
+        intro,
+        lines: lines.collect(),
+        footer: PICK_ONE.to_string(),
+        on: 0,
+    });
+    let Some((target, way)) = picked
+        .and_then(|i| i.parse::<usize>().ok())
+        .and_then(|i| entries.get(i).copied())
     else {
-        return; // anything that is not one of the offered numbers cancels
+        return;
     };
 
     if let Some(id) = thread.as_deref().filter(|_| way != Way::Prompt) {
@@ -1553,8 +1546,8 @@ mod model_menu_tests {
         }
     }
 
-    fn specs(c: &[Choice]) -> Vec<&str> {
-        c.iter().map(|(s, _)| s.as_str()).collect()
+    fn specs(c: &[Line]) -> Vec<&str> {
+        c.iter().map(Line::value).collect()
     }
 
     /// Only what a switch would act on, and every entry one `taimux model`
@@ -1573,8 +1566,9 @@ mod model_menu_tests {
         });
         let c = model_froms(&all);
         assert_eq!(specs(&c), ["opus-5-5/xhigh", "fable-5-2/high"]);
-        assert_eq!(c[0].1, "2 sessions");
-        assert_eq!(c[1].1, "1 session");
+        assert_eq!(c[0].offers[0].1, "2 sessions");
+        assert_eq!(c[1].offers[0].1, "1 session");
+        assert_eq!((c[0].key, c[1].key), ('1', '2'));
 
         // at two efforts, or at one nothing says: the model alone reaches all
         all.push(on("opus-5-5", Some("max"), true));
@@ -1590,47 +1584,53 @@ mod model_menu_tests {
                 "fable-5-2"
             ]
         );
-        assert_eq!(c[2].1, "3 sessions, at any effort");
+        assert_eq!(c[2].offers[0].1, "3 sessions, at any effort");
         assert!(specs(&c).iter().all(|s| Spec::parse(s).is_ok()));
         assert!(model_froms(&[]).is_empty());
     }
 
     #[test]
-    fn the_models_to_move_to_are_the_others_then_the_other_efforts() {
+    fn the_models_to_move_to_are_the_others_then_its_own_at_another_effort() {
         let known: Vec<String> = ["fable-5-2", "opus-5", "opus-5-5", "opus-5-6", "opus-5-6"]
             .map(String::from)
             .to_vec();
-        let c = model_tos(&Spec::parse("opus-5-5/xhigh").unwrap(), &known);
+        let tos = |from: &str| model_tos(&Spec::parse(from).unwrap(), &known);
+        let c = tos("opus-5-5/xhigh");
         assert_eq!(
             specs(&c),
+            ["opus-5-6", "opus-5", "fable-5-2", "opus-5-5/max"]
+        );
+        let offers = |l: &Line| -> Vec<String> { l.offers.iter().map(|o| o.0.clone()).collect() };
+        assert_eq!(
+            offers(&c[0]),
             [
                 "opus-5-6",
-                "opus-5",
-                "fable-5-2",
+                "opus-5-6/low",
+                "opus-5-6/medium",
+                "opus-5-6/high",
+                "opus-5-6/xhigh",
+                "opus-5-6/max"
+            ]
+        );
+        // the one it is at is no change, so it is not offered
+        assert_eq!(
+            offers(&c[3]),
+            [
                 "opus-5-5/low",
                 "opus-5-5/medium",
                 "opus-5-5/high",
                 "opus-5-5/max"
             ]
         );
+        // from the top there is only down, and at any effort they all are
+        assert_eq!(tos("opus-5-5/max")[3].value(), "opus-5-5/xhigh");
+        assert_eq!(tos("opus-5-5/low")[3].value(), "opus-5-5/medium");
+        assert_eq!(tos("opus-5-5")[3].offers.len(), 5);
+        let all = c.iter().flat_map(|l| &l.offers);
+        assert!(all.into_iter().all(|(s, _)| Spec::parse(s).is_ok()));
         // never more than there are digits for
-        let many: Vec<String> = (1..9).map(|n| format!("opus-4-{n}")).collect();
-        assert_eq!(model_tos(&Spec::parse("opus-5-5").unwrap(), &many).len(), 9);
-    }
-
-    #[test]
-    fn a_menu_is_answered_by_number_or_function_key() {
-        let c: Vec<Choice> = ["a", "b"].map(|s| (s.to_string(), String::new())).to_vec();
-        assert_eq!(picked(&Pressed::Key('2'), &c), Some("b"));
-        assert_eq!(picked(&Pressed::F(1), &c), Some("a"));
-        for p in [
-            Pressed::Key('0'),
-            Pressed::Key('3'),
-            Pressed::Key('\r'),
-            Pressed::Key('\u{1b}'),
-            Pressed::Unreadable,
-        ] {
-            assert_eq!(picked(&p, &c), None);
-        }
+        let many: Vec<String> = (1..12).map(|n| format!("opus-4-{n}")).collect();
+        let c = model_tos(&Spec::parse("opus-5-5").unwrap(), &many);
+        assert_eq!((c.len(), c[8].key), (9, '9'));
     }
 }

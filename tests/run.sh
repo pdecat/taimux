@@ -2024,7 +2024,7 @@ else
   ln -sf "$MOVD/2.1.300/claude" "$MOH/.local/bin/claude"
   # Its last reply was at max, and the process is newer than it: a resume brings
   # the model back and not the effort, which is then the one configured.
-  printf '%s\n' '{"isSidechain":false,"message":{"model":"claude-opus-5-5","role":"assistant","content":[{"type":"text","text":"done"}]},"type":"assistant","effort":"max","timestamp":"2026-01-02T03:04:05.000Z"}' > "$MOTR"
+  printf '%s\n' '{"isSidechain":false,"cwd":"'"$MOH"'","message":{"model":"claude-opus-5-5","role":"assistant","content":[{"type":"text","text":"done"}]},"type":"assistant","effort":"max","timestamp":"2026-01-02T03:04:05.000Z"}' > "$MOTR"
   printf '%s\n' '{"modelSettings":{"claude-opus-5-5":{"effortLevel":"xhigh"}}}' > "$MOH/.claude/settings.json"
   motmux new-session -d -x 80 -y 24 "exec '$MOVD/2.1.300/claude' -c 'read -r _' --resume '$MOTR'" 2>/dev/null
   MOTTY=""; mon=0
@@ -2080,14 +2080,38 @@ MOFAKE
     return 1
   }
   mowait "1  opus-5-5/xhigh"; eq "f12 lists the models in use" "0" "$?"
-  motmux send-keys 1
-  mowait "4  opus-5-5/max";   eq "…then where they can go"     "0" "$?"
-  motmux send-keys 4
+  motmux send-keys Enter
+  mowait "to which?";         eq "…enter picks the one highlighted" "0" "$?"
+  # The effort goes down one and up one, in the same breath, and the line below
+  # and back: two keys that arrive in one read are both taken.
+  motmux send-keys Left
+  mowait "‹ high ›";          eq "…left and right are the effort" "0" "$?"
+  motmux send-keys Right Down Up
+  mowait "▶ 1  opus-5-5         ‹ max"; eq "…up and down the model" "0" "$?"
+  motmux send-keys Enter
   mowait "Move 1 session?";   eq "…then asks, with the plan"   "0" "$?"
   has "…which names the session" "$(motmux capture-pane -p)" "proj: on a model"
+  has "…and where it would go"   "$(motmux capture-pane -p)" "move opus-5-5/xhigh to opus-5-5/max"
   motmux send-keys n
   mowait "Nothing moved.";    eq "…and a no moves nothing"     "0" "$?"
   eq  "nothing was typed into the pane"          "0" "$(grep -c 'send-keys' "$MOLOG")"
+
+  # ctrl-o's menu is the same one: down to the second agent, and enter opens it.
+  # Only the two agents put here are on its PATH, whatever this machine has.
+  mkdir -p "$MOH/agents"
+  for a in claude codex; do printf '#!/bin/sh\n' > "$MOH/agents/$a"; chmod +x "$MOH/agents/$a"; done
+  motmux new-window "PATH='$MOH/ft:$MOH/agents:/usr/bin:/bin' TMUXLOG='$MOLOG' MOTTY='$MOTTY' \
+    MOCWD='$TMP' HOME='$MOH' XDG_RUNTIME_DIR='$MOH/run' TAIMUX_REMOTE=0 '$MOBIN' _handoff %01; sleep 30" 2>/dev/null
+  mowait "▶ 1  Claude Code";  eq "ctrl-o opens on the conversation's own agent" "0" "$?"
+  motmux send-keys Down
+  mowait "▶ 2  Codex";        eq "…down goes to the next"      "0" "$?"
+  motmux send-keys Enter
+  mon=0
+  while [ "$mon" -lt 100 ] && ! grep -q '^new-window.*command codex' "$MOLOG"; do
+    mon=$((mon+1)); sleep 0.05
+  done
+  r=0; grep -q '^new-window.*command codex' "$MOLOG" || r=1
+  eq  "…and enter opens a window running it"     "0" "$r"
 
   motmux kill-server 2>/dev/null
 fi
