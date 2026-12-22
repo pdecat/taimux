@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.40.1](https://github.com/pdecat/taimux/compare/v0.40.0...v0.40.1) (2026-12-22)
+
+
+### Bug fixes
+
+* the model shown is the one a session is on after a resume ([8b28455](https://github.com/pdecat/taimux/commit/8b284552653777f4710072e873aea7cc2fac594e))
+* two restart runs no longer work the same panes at once ([10d0e07](https://github.com/pdecat/taimux/commit/10d0e078053ef71f083cb97e548e48ba16631c13))
+
 ## [0.40.0](https://github.com/pdecat/taimux/compare/v0.39.0...v0.40.0) (2026-12-22)
 
 
