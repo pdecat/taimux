@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.40.0](https://github.com/pdecat/taimux/compare/v0.39.0...v0.40.0) (2026-12-22)
+
+
+### Features
+
+* the F12 and Ctrl-o menus are moved in with the arrows ([16c9bc2](https://github.com/pdecat/taimux/commit/16c9bc26d0aa47f5ad3660ea2bf01dc68e6fafbd))
+
+
+### Bug fixes
+
+* the picker's header is worded to fit the popup it is in ([73f8026](https://github.com/pdecat/taimux/commit/73f8026c101fe707686c3a442e84c7f1a3534dce))
+
 ## [0.39.0](https://github.com/pdecat/taimux/compare/v0.38.0...v0.39.0) (2026-12-22)
 
 
