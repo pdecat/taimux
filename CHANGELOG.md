@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.40.3](https://github.com/pdecat/taimux/compare/v0.40.2...v0.40.3) (2026-12-23)
+
+
+### Bug fixes
+
+* sessions sort by when they last spoke, not by when a file was touched ([c2d2957](https://github.com/pdecat/taimux/commit/c2d295757c9d8ef644374ff7c0406441e13ce6d7))
+
 ## [0.40.2](https://github.com/pdecat/taimux/compare/v0.40.1...v0.40.2) (2026-12-22)
 
 
