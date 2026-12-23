@@ -530,6 +530,19 @@ printf '%%9\t%s\n' "$B" | scan
 eq "…and one that has said something since, is"  "/w/one" \
    "$(awk -F'\t' -v p="$A" '$4==p{print $5}' "$SF")"
 
+# Touched is not spoken to: a resume appends to the transcript with nothing said.
+F="$FC/projects/p1/ffff.jsonl"
+mk "$F" '{"type":"user","message":{"role":"user","content":"x"},"cwd":"/w/six","version":"2.1.1"}' \
+        '{"type":"assistant","message":{"model":"claude-x","role":"assistant","content":[]},"timestamp":"2025-10-01T12:00:00.000Z"}' \
+        '{"type":"cost-state"}'
+touch -d '2026-01-01 12:00' "$F"
+printf '%%9\t%s\n' "$B" | scan
+eq "a conversation is dated by its last reply" "$(date -d '2025-10-01T12:00:00Z' +%s)" \
+   "$(awk -F'\t' -v p="$F" '$4==p{print $9}' "$SF")"
+eq "…and by its file where it holds none"      "$(stat -c %Y "$A")" \
+   "$(awk -F'\t' -v p="$A" '$4==p{print $9}' "$SF")"
+rm -f "$F"
+
 # There is no cap by default any more: the bound used to be the newest 200, and
 # what it actually cost was the conversations you go looking for. The knob stays
 # for a machine that wants one back, and still takes the newest.
@@ -1407,11 +1420,11 @@ else
   # has its letters, scattered across four words.
   pnow=$(date +%s)
   {
-    printf 'sess %s 2\n' "$pnow"
-    printf '%s\t-\tclaude\t/p/new.jsonl\t/tmp\t2.1.229\ttrial and error then tests\tt\n' "$((pnow - 1800))"
-    printf '%s\t-\tclaude\t/p/led.jsonl\t/tmp\t2.1.229\trestart the ledger\tt\n' "$((pnow - 3600))"
-    printf '%s\t-\tclaude\t/p/mid.jsonl\t/tmp\t2.1.229\tapple pie\tt\n' "$((pnow - 2 * 86400))"
-    printf '%s\t-\tclaude\t/p/old.jsonl\t/tmp\t2.1.229\tcherry tart\tt\n' "$((pnow - 9 * 86400))"
+    printf 'sess %s 3\n' "$pnow"
+    printf '%s\t-\tclaude\t/p/new.jsonl\t/tmp\t2.1.229\ttrial and error then tests\tt\t%s\n' "$((pnow - 1800))" "$((pnow - 1800))"
+    printf '%s\t-\tclaude\t/p/led.jsonl\t/tmp\t2.1.229\trestart the ledger\tt\t%s\n' "$((pnow - 3600))" "$((pnow - 3600))"
+    printf '%s\t-\tclaude\t/p/mid.jsonl\t/tmp\t2.1.229\tapple pie\tt\t%s\n' "$((pnow - 2 * 86400))" "$((pnow - 2 * 86400))"
+    printf '%s\t-\tclaude\t/p/old.jsonl\t/tmp\t2.1.229\tcherry tart\tt\t%s\n' "$((pnow - 9 * 86400))" "$((pnow - 9 * 86400))"
   } > "$PT/run/taimux/sessions"
 
   pscreen() { ptmux capture-pane -p 2>/dev/null; }
@@ -1577,9 +1590,9 @@ QFEED
   chmod +x "$QT/feed"
   qnow=$(date +%s)
   {
-    printf 'sess %s 2\n' "$qnow"
-    printf '%s\t-\tclaude\t/p/new.jsonl\t/tmp\t2.1.229\tapple pie\tt\n' "$((qnow - 3600))"
-    printf '%s\t-\tclaude\t/p/old.jsonl\t/tmp\t2.1.229\tcherry tart\tt\n' "$((qnow - 86400))"
+    printf 'sess %s 3\n' "$qnow"
+    printf '%s\t-\tclaude\t/p/new.jsonl\t/tmp\t2.1.229\tapple pie\tt\t%s\n' "$((qnow - 3600))" "$((qnow - 3600))"
+    printf '%s\t-\tclaude\t/p/old.jsonl\t/tmp\t2.1.229\tcherry tart\tt\t%s\n' "$((qnow - 86400))" "$((qnow - 86400))"
   } > "$QT/run/taimux/sessions"
   # What the older one said, as the indexer files it: the URL is in there and
   # on neither row. The file name is the row id with everything awkward folded.

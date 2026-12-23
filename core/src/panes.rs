@@ -479,15 +479,29 @@ pub fn running(
 ///
 /// Every other pane is dated by its hook line, which `hook::current` has already
 /// brought up to date from its transcript.
+///
+/// Either way that is when its turn opened or closed, so a session part way
+/// through one keeps its place while it works, and two working side by side do
+/// not trade places at every refresh. One that stops to ask has said something,
+/// though, and is dated by the question: 45 minutes into its turn, it otherwise
+/// sorted under a session that had been done for 40.
 pub fn last_said(
     own: Option<&crate::status::Own>,
     hook: Option<&crate::hook::Entry>,
 ) -> Option<i64> {
-    own.filter(|o| o.via.elsewhere())
-        .and_then(|o| o.transcript())
+    let turn = own
+        .filter(|o| o.via.elsewhere())
+        // by id where it is not under its own directory's project, as in
+        // `conv::shown_in_pane`
+        .and_then(|o| {
+            o.transcript()
+                .or_else(|| crate::conv::transcript_by_id(&o.session_id))
+        })
         .and_then(|t| crate::turn::last_event_in(&t))
         .map(|(_, at)| at)
-        .or_else(|| hook.map(|e| e.last).filter(|&t| t > 0))
+        .or_else(|| hook.map(|e| e.last).filter(|&t| t > 0));
+    // `None` is the smallest, so this is the later of the two, or the one there is
+    turn.max(own.and_then(|o| o.asked_at()))
 }
 
 /// The model the session a claude pane shows is on, as a row says it: that of
@@ -533,7 +547,10 @@ fn row_of(
     // What the session says it is doing, which is the answer wherever there
     // is one: see `state::reading`. Only claude publishes it.
     let own = if agent == "claude" {
-        crate::status::of(pid, &|| screen.clone())
+        crate::status::of(pid, &|| crate::status::Seen {
+            screen: screen.clone(),
+            title: pane.title.clone(),
+        })
     } else {
         None
     };
@@ -649,7 +666,8 @@ pub fn look(id: &str, pid: i32) -> (crate::state::State, Option<String>) {
     let hook = crate::hook::current(id, pid);
     let state = crate::state::reading(
         &screen,
-        crate::status::of(pid, &|| screen.clone()).and_then(|o| o.state()),
+        crate::status::of(pid, &|| crate::status::Seen::with(id, screen.clone()))
+            .and_then(|o| o.state()),
         hook.as_ref().map(|e| e.state.as_str()),
     );
     let mode = crate::conv::current_mode(&screen, hook.as_ref().map(|e| e.mode.as_str()));
@@ -1104,6 +1122,30 @@ mod tests {
         assert_eq!(last_said(None, Some(&frozen)), Some(1_000));
         // Nothing to go on is still no date, not zero.
         assert_eq!(last_said(None, None), None);
+
+        // Stopped part way through its turn to ask: dated by the question,
+        // whichever process runs it, and with no other date to go on too.
+        let asking = |via, what: &str, at| Own {
+            status: "waiting".into(),
+            waiting_for: what.into(),
+            at,
+            ..own(via)
+        };
+        for what in ["input needed", "permission prompt"] {
+            let o = asking(Via::OwnFile, what, 5_000);
+            assert_eq!(last_said(Some(&o), Some(&frozen)), Some(5_000), "{what}");
+            assert_eq!(last_said(Some(&o), None), Some(5_000), "{what}");
+        }
+        let o = asking(Via::Shown, "input needed", turn + 60_000);
+        assert_eq!(last_said(Some(&o), None), Some(turn + 60_000));
+        // A menu opened over it says nothing, and neither does being busy.
+        let o = asking(Via::OwnFile, "dialog open", 5_000);
+        assert_eq!(last_said(Some(&o), Some(&frozen)), Some(1_000));
+        let o = Own {
+            status: "busy".into(),
+            ..asking(Via::OwnFile, "", 5_000)
+        };
+        assert_eq!(last_said(Some(&o), Some(&frozen)), Some(1_000));
 
         std::env::remove_var("CLAUDE_CONFIG_DIR");
         let _ = std::fs::remove_dir_all(&root);

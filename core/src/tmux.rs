@@ -454,6 +454,11 @@ pub fn preview_dead(id: &str, query: &str) -> String {
 
 // ---- moved out of main.rs: these are tmux calls, and main.rs is a dispatcher.
 
+/// The title a pane's program last gave it, or None once the pane has gone.
+pub fn title(pane_id: &str) -> Option<String> {
+    ask(&["display-message", "-p", "-t", pane_id, "#{pane_title}"])
+}
+
 /// One pane's screen. The single most repeated fork in a list build: 26 panes,
 /// ~2ms each, on a timer, for every open picker. Caching it here is most of why
 /// the daemon exists.

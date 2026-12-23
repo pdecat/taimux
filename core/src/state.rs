@@ -105,10 +105,11 @@ fn is_rule(l: &str) -> bool {
 /// other hosts. A sent prompt has conversation above it, and a dialog's cursor
 /// has the question. A scrolled viewport says so on its last line,
 /// `N new messages (ctrl+End) ↓` or `Jump to bottom (ctrl+End) ↓`, and has no
-/// box at all.
+/// box at all. By 2.1.355 the key is spelt `(ctrl+end)`, and scrolled away from
+/// a question the line is `Waiting for your answer (ctrl+end) ↓`.
 pub fn live_box(lines: &[&str]) -> Option<usize> {
     let last = lines.iter().rev().find(|l| !l.trim().is_empty())?;
-    if last.contains("(ctrl+End)") {
+    if last.to_ascii_lowercase().contains("(ctrl+end)") {
         return None;
     }
     (0..lines.len()).rev().find(|&i| {
@@ -129,8 +130,8 @@ pub fn live_box(lines: &[&str]) -> Option<usize> {
 /// A dialog (a question, a permission prompt) takes the box's place, and the
 /// named rule is then the last line on screen, under it: found on an agent
 /// view pane on 2.1.348 holding a question, which read as showing no session.
-/// A scrolled viewport ends on its `(ctrl+End)` line, not a rule, so it still
-/// names nothing.
+/// A scrolled viewport ends on its `(ctrl+end)` line, not a rule, so it still
+/// names nothing: `status::shown` then goes by the pane's title.
 pub fn box_label(screen: &str) -> Option<String> {
     let lines: Vec<&str> = screen.lines().collect();
     let last = || lines.iter().rev().find(|l| !l.trim().is_empty());
@@ -593,6 +594,11 @@ mod tests {
             box_label("──── billing: accounts ─\n  Jump to bottom (ctrl+End) ↓\n"),
             None
         );
+        // the spelling since, over a question: `Ask` is the dialog's own rule
+        let asked = "──── billing: accounts ─\n❯ sent earlier\n────────\n  Ask · Dongle\n\
+                     \x20        Waiting for your answer (ctrl+end) ↓\n";
+        assert_eq!(live_box(&asked.lines().collect::<Vec<_>>()), None);
+        assert_eq!(box_label(asked), None);
     }
 
     #[test]

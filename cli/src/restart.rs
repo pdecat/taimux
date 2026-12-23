@@ -403,7 +403,7 @@ pub trait Env {
     /// What the session says it is doing, Claude Code's own status
     /// (`status::of`), which outranks the hook line wherever there is one.
     /// `None` by default, and for every fixture that predates it.
-    fn own_state(&self, _pid: i32, _screen: &str) -> Option<state::State> {
+    fn own_state(&self, _pane: &str, _pid: i32, _screen: &str) -> Option<state::State> {
         None
     }
     /// The background session this pane shows when another process runs it:
@@ -690,7 +690,7 @@ pub fn plan(
             }
         }
         let hook = e.hook_state(id, pid);
-        let st = state::reading(&screen, e.own_state(pid, &screen), hook.as_deref());
+        let st = state::reading(&screen, e.own_state(id, pid, &screen), hook.as_deref());
         if st.as_str() != "idle" && !o.include_busy {
             p.skipped.push(format!(
                 "{} {}  {}, {}: rerun when idle, or --include-busy",
@@ -1598,13 +1598,18 @@ impl Env for Live {
     fn hook_mode(&self, pane: &str, pid: i32) -> Option<String> {
         taimux_core::hook::hook_entry(pane, pid).map(|e| e.mode)
     }
-    fn own_state(&self, pid: i32, screen: &str) -> Option<state::State> {
-        taimux_core::status::of(pid, &|| screen.to_string()).and_then(|o| o.state())
+    fn own_state(&self, pane: &str, pid: i32, screen: &str) -> Option<state::State> {
+        taimux_core::status::of(pid, &|| {
+            taimux_core::status::Seen::with(pane, screen.to_string())
+        })
+        .and_then(|o| o.state())
     }
     fn elsewhere(&self, pane: &str, pid: i32) -> Option<Elsewhere> {
-        // the screen is only read for a pane whose conversation has moved
-        let o =
-            taimux_core::status::of(pid, &|| self.capture(pane)).filter(|o| o.via.elsewhere())?;
+        // the pane is only read when its process is agent view's client
+        let o = taimux_core::status::of(pid, &|| {
+            taimux_core::status::Seen::with(pane, self.capture(pane))
+        })
+        .filter(|o| o.via.elsewhere())?;
         let id = if o.job.is_empty() {
             o.session_id.get(..8).unwrap_or(&o.session_id)
         } else {
@@ -2202,7 +2207,7 @@ mod plan_tests {
         fn hook_mode(&self, pane: &str, _pid: i32) -> Option<String> {
             self.modes.get(pane).cloned()
         }
-        fn own_state(&self, pid: i32, _screen: &str) -> Option<state::State> {
+        fn own_state(&self, _pane: &str, pid: i32, _screen: &str) -> Option<state::State> {
             self.own.get(&pid).copied()
         }
         fn elsewhere(&self, _pane: &str, pid: i32) -> Option<Elsewhere> {

@@ -154,7 +154,7 @@ pub fn resolve_from_pane(pane: &str, cwd: &str, pid: i32) -> Option<Resolved> {
     // whose conversation was backgrounded from under it, is a session another
     // process is running: naming it here would have `restart` resume it a
     // second time in this pane, both writing one transcript.
-    if let Some(t) = crate::status::of(pid, &String::new)
+    if let Some(t) = crate::status::of(pid, &crate::status::Seen::default)
         .filter(|o| matches!(o.via, crate::status::Via::OwnFile | crate::status::Via::Cli))
         .and_then(|o| o.transcript())
     {
@@ -178,18 +178,18 @@ pub fn resolve_from_pane(pane: &str, cwd: &str, pid: i32) -> Option<Resolved> {
 /// session that had opened that issue the same morning sat in a pane.
 ///
 /// Agent view on its own list shows no session, and neither does one whose
-/// session is not named on screen. The pane map is not asked about either: what
+/// session neither its screen nor its title names. The pane map is not asked about either: what
 /// it holds was written by whatever the pane ran before.
 ///
-/// `screen` is only read for a pane whose session is another process's, as in
+/// `seen` is only read for a pane whose session is another process's, as in
 /// `status::of`.
 pub fn shown_in_pane(
     pane: &str,
     cwd: &str,
     pid: i32,
-    screen: &dyn Fn() -> String,
+    seen: &dyn Fn() -> crate::status::Seen,
 ) -> Option<PathBuf> {
-    match crate::status::of(pid, screen).filter(|o| o.via.elsewhere()) {
+    match crate::status::of(pid, seen).filter(|o| o.via.elsewhere()) {
         // By id where it is not under its own directory's project, since a job
         // keeps the project it was created in.
         Some(o) => o.transcript().or_else(|| transcript_by_id(&o.session_id)),
@@ -481,7 +481,12 @@ mod attach_tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let on = |s: &'static str| shown_in_pane("%7", "/w", vpid, &move || s.to_string());
+        let on = |s: &'static str| {
+            shown_in_pane("%7", "/w", vpid, &move || crate::status::Seen {
+                screen: s.to_string(),
+                title: String::new(),
+            })
+        };
         let named = on("──── proj: the issue ─\n❯ \n");
         let list = on("  ↑/↓ to select\n");
         let acting = resolve_from_pane("%7", "/nowhere", vpid);

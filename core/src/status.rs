@@ -61,6 +61,30 @@ pub struct Own {
     pub via: Via,
 }
 
+/// What a pane shows of the session it is on: all there is to go by for one
+/// whose process is only a client of it.
+#[derive(Debug, Clone, Default)]
+pub struct Seen {
+    pub screen: String,
+    /// The pane's title, as tmux has it.
+    pub title: String,
+}
+
+impl Seen {
+    /// Both, asked of tmux.
+    pub fn on(pane_id: &str) -> Seen {
+        Seen::with(pane_id, crate::tmux::capture(pane_id).unwrap_or_default())
+    }
+
+    /// The title asked of tmux, for a caller with the screen already in hand.
+    pub fn with(pane_id: &str, screen: String) -> Seen {
+        Seen {
+            screen,
+            title: crate::tmux::title(pane_id).unwrap_or_default(),
+        }
+    }
+}
+
 /// Where an answer came from: `taimux state` says, and only a process's own
 /// file may name the conversation that process is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +109,7 @@ impl Via {
             Via::OwnFile => "its own status file",
             Via::Attached => "the background session it attaches to",
             Via::MovedTo => "the background session its conversation moved to",
-            Via::Shown => "the background session on its screen",
+            Via::Shown => "the background session it shows",
             Via::Cli => "claude agents --json",
         }
     }
@@ -107,6 +131,16 @@ impl Own {
             "idle" => Some(State::Idle),
             _ => None,
         }
+    }
+
+    /// When the session asked what it is waiting on an answer to, in epoch
+    /// milliseconds, or None when it is not.
+    ///
+    /// `dialog open` is not a question of the session's: it is a menu somebody
+    /// opened over it, or one a restart came up with, and nothing was said.
+    pub fn asked_at(&self) -> Option<i64> {
+        (self.status == "waiting" && self.waiting_for != "dialog open" && self.at > 0)
+            .then_some(self.at)
     }
 
     /// The transcript this conversation is written to, if it is where Claude
@@ -209,13 +243,13 @@ pub fn sessions_dir() -> PathBuf {
 /// A pane running `claude attach <id>` holds no session of its own: it shows a
 /// background one, which runs in agent view's supervisor under another pid, and
 /// that session's file is the one read. So does a pane whose conversation was
-/// moved into the background, which `screen` is for: see `away`. It is only
-/// asked for that one case, so a caller with no screen at hand can hand over
-/// `String::new` and lose nothing else.
+/// moved into the background, and so does agent view, which `seen` is for: see
+/// `shown`. It is only asked for those, so a caller with no screen at hand can
+/// hand over `Seen::default` and lose nothing else.
 ///
 /// `TAIMUX_CLAUDE_STATUS=0` turns the whole reading off, which leaves every row
 /// to the hook line and the screen exactly as before it existed.
-pub fn of(pid: i32, screen: &dyn Fn() -> String) -> Option<Own> {
+pub fn of(pid: i32, seen: &dyn Fn() -> Seen) -> Option<Own> {
     if pid <= 0 || !crate::env::on("TAIMUX_CLAUDE_STATUS") {
         return None;
     }
@@ -223,7 +257,7 @@ pub fn of(pid: i32, screen: &dyn Fn() -> String) -> Option<Own> {
         &sessions_dir(),
         pid,
         &|| crate::conv::argv_of(pid),
-        screen,
+        seen,
         &from_cli,
     )
 }
@@ -233,7 +267,7 @@ fn read_in(
     dir: &Path,
     pid: i32,
     argv: &dyn Fn() -> Vec<String>,
-    screen: &dyn Fn() -> String,
+    seen: &dyn Fn() -> Seen,
     cli: &dyn Fn(i32) -> Option<Own>,
 ) -> Option<Own> {
     let argv = argv();
@@ -250,7 +284,7 @@ fn read_in(
     // working in plain sight, went out with no date and sank to the bottom of
     // the by-date list, under sessions idle for six weeks.
     if crate::conv::agent_view(&argv) {
-        return shown(dir, screen);
+        return shown(dir, seen);
     }
     let Ok(text) = std::fs::read_to_string(dir.join(format!("{}.json", pid))) else {
         return None;
@@ -264,7 +298,7 @@ fn read_in(
     let parked = f.parked_job.clone().filter(|j| !j.is_empty());
     match judge(f, pid, started(pid).as_deref(), Via::OwnFile) {
         Verdict::Own(o) => match moved_to(&o).or(parked) {
-            Some(next) => away(&next, dir, screen),
+            Some(next) => away(&next, dir, seen),
             None => Some(o),
         },
         Verdict::Stale => None,
@@ -288,17 +322,47 @@ fn read_in(
 /// Found on a pane listed on 2.1.299, its own process's version, while it showed
 /// a session whose worker ran 2.1.296: its own conversation had gone to a job
 /// retired five minutes later, and it had been attached to another one since.
-fn away(next: &str, dir: &Path, screen: &dyn Fn() -> String) -> Option<Own> {
+fn away(next: &str, dir: &Path, seen: &dyn Fn() -> Seen) -> Option<Own> {
     let moved = attached_to(next, dir, Via::MovedTo);
-    match shown(dir, screen) {
+    match shown(dir, seen) {
         Some(s) if moved.as_ref().is_none_or(|m| m.pid != s.pid) => Some(s),
         _ => moved,
     }
 }
 
-/// The one background session whose name agent view draws on this screen.
-fn shown(dir: &Path, screen: &dyn Fn() -> String) -> Option<Own> {
-    crate::state::box_label(&screen()).and_then(|l| named(&l, dir))
+/// The one background session agent view shows here: the one whose name it
+/// draws on the screen, else the one it titles the pane with.
+///
+/// The screen names nothing while it is scrolled up, since the named rule is at
+/// the bottom of it. Found on 2.1.357 on a pane scrolled away from a question it
+/// was holding: listed idle, with no date, and so last of all in the by-date
+/// list. The title is not a leftover of the session shown before: going from one
+/// to another passes by the list, which titles the pane `claude agents`, or
+/// `1 awaiting input · claude agents`. It comes second all the same, because a
+/// client can be attached and never set one.
+fn shown(dir: &Path, seen: &dyn Fn() -> Seen) -> Option<Own> {
+    let seen = seen();
+    crate::state::box_label(&seen.screen)
+        .and_then(|l| named(&l, dir))
+        .or_else(|| titled(&seen.title, dir))
+}
+
+/// The one live background session this pane title names, whole: `✳ <name>`, the
+/// glyph being whatever the session is doing, or the name alone.
+fn titled(title: &str, dir: &Path) -> Option<Own> {
+    let title = title.trim();
+    let name = match title.split_once(' ') {
+        Some((glyph, rest)) if !glyph.contains(|c: char| c.is_ascii() || c.is_alphanumeric()) => {
+            rest.trim_start()
+        }
+        _ => title,
+    };
+    if name.is_empty() {
+        return None;
+    }
+    live(dir, Via::Shown, |f| {
+        f.kind.as_deref() == Some("bg") && f.name.as_deref() == Some(name)
+    })
 }
 
 /// Where the conversation went, when it is no longer this process's to report.
@@ -660,6 +724,14 @@ mod tests {
         (pid, started(pid).expect("this process has a start time"))
     }
 
+    /// A pane showing this, with no title to go by.
+    fn screen(s: &str) -> Seen {
+        Seen {
+            screen: s.to_string(),
+            title: String::new(),
+        }
+    }
+
     fn no_cli(_: i32) -> Option<Own> {
         panic!("the CLI was asked when the file answered")
     }
@@ -721,12 +793,12 @@ mod tests {
             file(pid, &start, "busy", None),
         )
         .unwrap();
-        let o = read_in(&d, pid, &Vec::new, &String::new, &no_cli).expect("an answer");
+        let o = read_in(&d, pid, &Vec::new, &Seen::default, &no_cli).expect("an answer");
         assert_eq!((o.status.as_str(), o.via), ("busy", Via::OwnFile));
 
         std::fs::write(d.join(format!("{pid}.json")), file(pid, "1", "busy", None)).unwrap();
         assert_eq!(
-            read_in(&d, pid, &Vec::new, &String::new, &no_cli),
+            read_in(&d, pid, &Vec::new, &Seen::default, &no_cli),
             None,
             "a stale file"
         );
@@ -745,14 +817,14 @@ mod tests {
             asked.set(asked.get() + 1);
             None
         };
-        assert_eq!(read_in(&d, pid, &Vec::new, &String::new, &cli), None);
+        assert_eq!(read_in(&d, pid, &Vec::new, &Seen::default, &cli), None);
         assert_eq!(asked.get(), 0, "no file: a version that writes none");
         std::fs::write(
             d.join(format!("{pid}.json")),
             format!(r#"{{"pid":{pid},"procStart":"{start}","phase":"thinking"}}"#),
         )
         .unwrap();
-        assert_eq!(read_in(&d, pid, &Vec::new, &String::new, &cli), None);
+        assert_eq!(read_in(&d, pid, &Vec::new, &Seen::default, &cli), None);
         assert_eq!(asked.get(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -775,7 +847,7 @@ mod tests {
         let attach = argv(&["claude", "attach", "631622b9"]);
         // the attach client is some other pid, with no file of its own
         let o =
-            read_in(&d, 9_999_999, &attach, &String::new, &no_cli).expect("the attached session");
+            read_in(&d, 9_999_999, &attach, &Seen::default, &no_cli).expect("the attached session");
         assert_eq!((o.status.as_str(), o.via), ("waiting", Via::Attached));
         // an id naming nothing, and a pane that attaches to nothing
         assert_eq!(
@@ -783,13 +855,13 @@ mod tests {
                 &d,
                 9_999_999,
                 &argv(&["claude", "attach", "ffffffff"]),
-                &String::new,
+                &Seen::default,
                 &no_cli
             ),
             None
         );
         assert_eq!(
-            read_in(&d, 9_999_999, &argv(&["claude"]), &String::new, &no_cli),
+            read_in(&d, 9_999_999, &argv(&["claude"]), &Seen::default, &no_cli),
             None
         );
 
@@ -800,7 +872,7 @@ mod tests {
             r#"{"pid":9999999,"sessionId":"f847301e","kind":"interactive","name":"renovate-27"}"#,
         )
         .unwrap();
-        let o = read_in(&d, 9_999_999, &attach, &String::new, &no_cli).expect("still attached");
+        let o = read_in(&d, 9_999_999, &attach, &Seen::default, &no_cli).expect("still attached");
         assert_eq!((o.via, o.pid), (Via::Attached, pid));
 
         // a job started by resuming a conversation runs under that one's id, and
@@ -816,7 +888,7 @@ mod tests {
             &d,
             9_999_999,
             &argv(&["claude", "attach", "880ae832"]),
-            &String::new,
+            &Seen::default,
             &no_cli,
         )
         .expect("by its job id");
@@ -849,7 +921,7 @@ mod tests {
         std::fs::write(&t, "{\"type\":\"user\"}\n").unwrap();
         // not moved yet: its own word stands
         assert_eq!(
-            read_in(&dir, pid, &Vec::new, &String::new, &no_cli)
+            read_in(&dir, pid, &Vec::new, &Seen::default, &no_cli)
                 .unwrap()
                 .via,
             Via::OwnFile
@@ -863,7 +935,7 @@ mod tests {
         .unwrap();
         // moved, and the worker it moved into has stopped: no answer, so the
         // row falls back to the hook line and the screen
-        assert_eq!(read_in(&dir, pid, &Vec::new, &String::new, &no_cli), None);
+        assert_eq!(read_in(&dir, pid, &Vec::new, &Seen::default, &no_cli), None);
 
         // the worker, alive
         let mut worker = Command::new("sleep").arg("30").spawn().unwrap();
@@ -874,7 +946,7 @@ mod tests {
             "2447b564-7a96-4774-b70a-ef4b730bdd4d",
         );
         std::fs::write(dir.join(format!("{wpid}.json")), bg).unwrap();
-        let o = read_in(&dir, pid, &Vec::new, &String::new, &no_cli).expect("where it went");
+        let o = read_in(&dir, pid, &Vec::new, &Seen::default, &no_cli).expect("where it went");
         assert_eq!((o.status.as_str(), o.via), ("idle", Via::MovedTo));
 
         let _ = worker.kill();
@@ -918,7 +990,7 @@ mod tests {
             );
         std::fs::write(dir.join(format!("{wpid}.json")), bg).unwrap();
 
-        let shows = |s: &'static str| move || s.to_string();
+        let shows = |s: &'static str| move || screen(s);
         let o = read_in(
             &dir,
             pid,
@@ -988,7 +1060,7 @@ mod tests {
             );
         std::fs::write(d.join(format!("{pid}.json")), bg).unwrap();
         let argv = |a: &'static [&'static str]| move || a.iter().map(|s| s.to_string()).collect();
-        let shows = |s: &'static str| move || s.to_string();
+        let shows = |s: &'static str| move || screen(s);
         let agents = argv(&["/home/u/.local/bin/claude", "agents"]);
         // at its prompt box
         let o = read_in(
@@ -1013,6 +1085,36 @@ mod tests {
             read_in(&d, 9_999_999, &agents, &asking, &no_cli).map(|o| o.pid),
             Some(pid)
         );
+        // scrolled up from that question, where only the title still names it
+        let paged = |title: &'static str| {
+            move || Seen {
+                title: title.to_string(),
+                ..screen("❯ resume\n────\n  Ask · Plan\n    Waiting for your answer (ctrl+end) ↓\n")
+            }
+        };
+        for t in [
+            "✳ claranet-ai: litellm-upgrade-plan",
+            "⠂ claranet-ai: litellm-upgrade-plan",
+            "claranet-ai: litellm-upgrade-plan",
+        ] {
+            let o = read_in(&d, 9_999_999, &agents, &paged(t), &no_cli).expect(t);
+            assert_eq!((o.via, o.state()), (Via::Shown, Some(State::Input)), "{t}");
+        }
+        // …and the titles of the list, of no session, and of part of a name
+        for t in [
+            "claude agents",
+            "1 awaiting input · claude agents",
+            "",
+            "✳",
+            "✳ claranet-ai: litellm",
+            "about claranet-ai: litellm-upgrade-plan",
+        ] {
+            assert_eq!(
+                read_in(&d, 9_999_999, &agents, &paged(t), &no_cli),
+                None,
+                "{t}"
+            );
+        }
         // its own list, a name no background session has, and the listing
         // taimux runs itself: nothing to go on
         for (a, s) in [
@@ -1058,7 +1160,7 @@ mod tests {
                 "\"kind\":\"bg\",\"jobId\":\"594a69fd\",\"name\":\"shelly: pairing\"",
             );
         std::fs::write(dir.join(format!("{wpid}.json")), bg).unwrap();
-        let shows = || "x\n──── shelly: pairing ─\n❯ \n".to_string();
+        let shows = || screen("x\n──── shelly: pairing ─\n❯ \n");
 
         // never parked: its own word stands, whatever the screen draws
         std::fs::write(dir.join(format!("{pid}.json")), client("null")).unwrap();
@@ -1077,7 +1179,7 @@ mod tests {
         // …and with nothing on screen to go on, no answer rather than the
         // empty conversation it parked
         assert_eq!(
-            read_in(&dir, pid, &Vec::new, &|| "────\n❯ \n".to_string(), &no_cli),
+            read_in(&dir, pid, &Vec::new, &|| screen("────\n❯ \n"), &no_cli),
             None
         );
 

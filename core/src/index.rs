@@ -14,15 +14,19 @@
 //!   <the blob, one line, no tabs>
 //!
 //! sessions
-//!   sess <epoch> 2
-//!   <mtime> <pane|-> <agent> <key> <cwd> <version> <title> <t|p>
+//!   sess <epoch> 3
+//!   <mtime> <pane|-> <agent> <key> <cwd> <version> <title> <t|p> <said>
 //! ```
 //!
 //! One index file per PANE, not per transcript: the pane is what the list is
 //! keyed by, and a `/clear` moving a pane onto a new conversation is then just a
 //! header naming a transcript that is no longer this pane's.
 //!
-//! The `2` on the sessions header is a format version, and the only thing that
+//! `mtime` is when the conversation's store last changed, and only says whether to
+//! read it again; `said` is when it last said something, which is what the list
+//! shows and sorts on. Both are epoch seconds.
+//!
+//! The `3` on the sessions header is a format version, and the only thing that
 //! reads it is the check that refuses an older file. There is nothing to migrate:
 //! this cache lives in `XDG_RUNTIME_DIR`, dies with the boot, and is rewritten
 //! whole on every pass, so a version taimux does not recognise is one pass of
@@ -289,7 +293,10 @@ pub fn preview_match(pane: &str, q: &Query, want: usize) -> Vec<String> {
 
 /// One row of the sessions cache.
 pub struct Session {
+    /// When its store last changed, in epoch seconds: see `agents::Past`.
     pub mtime: i64,
+    /// When it last said something, in epoch seconds: see `agents::said`.
+    pub said: i64,
     /// `-` when no pane is on this conversation. Only ever a pane id for claude,
     /// which is the one agent that publishes which conversation a pane is on.
     pub pane: String,
@@ -307,7 +314,7 @@ pub struct Session {
 }
 
 /// The version of the cache format this build writes and will read.
-const FORMAT: &str = "2";
+const FORMAT: &str = "3";
 
 /// The header a sessions cache opens with.
 pub fn header(now: i64) -> String {
@@ -334,11 +341,13 @@ pub fn read_sessions(path: &std::path::Path) -> Vec<Session> {
     lines
         .filter_map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
-            if f.len() < 8 {
+            if f.len() < 9 {
                 return None;
             }
+            let mtime = f[0].parse().unwrap_or(0);
             Some(Session {
-                mtime: f[0].parse().unwrap_or(0),
+                mtime,
+                said: f[8].parse().unwrap_or(mtime),
                 pane: f[1].to_string(),
                 agent: f[2].to_string(),
                 key: f[3].to_string(),
@@ -471,8 +480,8 @@ pub fn past_session(agent: &str, key: &str) -> Option<Session> {
 /// rows under it are newest first too. Ties go by key, as the indexer breaks
 /// them. A loop in `parent` cannot hide a row: whatever no root reaches is
 /// listed as a root of its own.
-fn tree_order(mtime: &[i64], key: &[&str], parent: &[Option<usize>]) -> Vec<(usize, usize, i64)> {
-    let n = mtime.len();
+fn tree_order(said: &[i64], key: &[&str], parent: &[Option<usize>]) -> Vec<(usize, usize, i64)> {
+    let n = said.len();
     let mut kids: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut roots = Vec::new();
     for i in 0..n {
@@ -490,17 +499,17 @@ fn tree_order(mtime: &[i64], key: &[&str], parent: &[Option<usize>]) -> Vec<(usi
     fn newest(
         i: usize,
         kids: &[Vec<usize>],
-        mtime: &[i64],
+        said: &[i64],
         memo: &mut [Option<i64>],
         depth: usize,
     ) -> i64 {
         if let Some(v) = memo[i] {
             return v;
         }
-        let mut v = mtime[i];
+        let mut v = said[i];
         if depth < 32 {
             for &k in &kids[i] {
-                v = v.max(newest(k, kids, mtime, memo, depth + 1));
+                v = v.max(newest(k, kids, said, memo, depth + 1));
             }
         }
         memo[i] = Some(v);
@@ -508,7 +517,7 @@ fn tree_order(mtime: &[i64], key: &[&str], parent: &[Option<usize>]) -> Vec<(usi
     }
     let mut memo = vec![None; n];
     let tree: Vec<i64> = (0..n)
-        .map(|i| newest(i, &kids, mtime, &mut memo, 0))
+        .map(|i| newest(i, &kids, said, &mut memo, 0))
         .collect();
     let by_recency = |list: &mut Vec<usize>| {
         list.sort_by(|&a, &b| tree[b].cmp(&tree[a]).then_with(|| key[a].cmp(key[b])));
@@ -563,7 +572,7 @@ fn past_rows(
     // stands on its own here.
     let keep: Vec<usize> = (0..all.len()).filter(|&i| all[i].pane == "-").collect();
     let at: HashMap<usize, usize> = keep.iter().enumerate().map(|(j, &i)| (i, j)).collect();
-    let mtime: Vec<i64> = keep.iter().map(|&i| all[i].mtime).collect();
+    let said: Vec<i64> = keep.iter().map(|&i| all[i].said).collect();
     let key: Vec<&str> = keep.iter().map(|&i| all[i].key.as_str()).collect();
     let up: Vec<Option<usize>> = keep
         .iter()
@@ -576,7 +585,7 @@ fn past_rows(
         })
         .collect();
     let mut s = String::new();
-    for (j, depth, tree) in tree_order(&mtime, &key, &up) {
+    for (j, depth, tree) in tree_order(&said, &key, &up) {
         let e = &all[keep[j]];
         let title = if e.title.is_empty() {
             "(no title)"
@@ -602,7 +611,7 @@ fn past_rows(
         s.push_str(&format!(
             "{}\t{}\t{}\t{}\t{}\tdead\t-\t{}\t{}",
             past_id(&e.agent, &e.key),
-            age(e.mtime, now),
+            age(e.said, now),
             cwd,
             agent,
             version,
@@ -668,6 +677,7 @@ mod tests {
     fn sess(mtime: i64, pane: &str, key: &str) -> Session {
         Session {
             mtime,
+            said: mtime,
             pane: pane.into(),
             agent: "claude".into(),
             key: key.into(),
@@ -712,6 +722,31 @@ mod tests {
         let first: Vec<&str> = rows.lines().next().unwrap().split('\t').collect();
         assert_eq!(first.len(), 9);
         assert_eq!(first[8], ((now - 60) * 1000).to_string());
+    }
+
+    /// Resuming a conversation touches its transcript with nothing said, so one
+    /// last spoken to in September came up as yesterday's, above everything said
+    /// since. When it last SAID something is what counts, for its place, for the
+    /// date the picker sorts on and for the age the row shows.
+    #[test]
+    fn a_past_row_is_dated_by_what_was_said_and_not_by_its_file() {
+        let now = 100_000_000;
+        let touched = Session {
+            said: now - 90 * 86_400,
+            ..sess(now - 3_600, "-", "/touched")
+        };
+        let rows = past_rows(
+            vec![touched, sess(now - 5 * 86_400, "-", "/spoken")],
+            &[],
+            &HashMap::new(),
+            &HashSet::new(),
+            now,
+        );
+        let rows: Vec<Vec<&str>> = rows.lines().map(|l| l.split('\t').collect()).collect();
+        assert_eq!(rows[0][0], "dead:claude:/spoken");
+        assert_eq!(rows[1][0], "dead:claude:/touched");
+        assert_eq!(rows[1][1], age(now - 90 * 86_400, now));
+        assert_eq!(rows[1][8], ((now - 90 * 86_400) * 1000).to_string());
     }
 
     /// A fork goes straight under its original, and the two go where the

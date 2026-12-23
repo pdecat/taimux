@@ -148,9 +148,58 @@ pub fn read_tail(path: &Path, max: u64) -> Option<String> {
 /// transcript whose tail has a turn in it, nearly every one, costs exactly what
 /// it did.
 pub fn last_event_in(path: &Path) -> Option<(Event, i64)> {
+    newest_in(path, last_event)
+}
+
+/// When the conversation in the transcript at `path` last said something, in
+/// epoch milliseconds: its newest turn event or reply, whichever is later.
+///
+/// What a PAST conversation is dated by. Not the file's own mtime, which every
+/// resume moves by appending its bookkeeping (see `REACH`) with nothing said:
+/// of 829 conversations on one host, 450 were dated over an hour late by it and
+/// 238 over a day, one that ended in September reading as yesterday's.
+///
+/// The replies count here, where `last_event_in` leaves them out, because a
+/// past conversation can have ended without closing its turn (killed part way,
+/// or run headless, which records no turn at all), and its last reply is then
+/// the last thing it said. No other record will do: a resume does write some
+/// with a date on them, the report of a background task it killed and the
+/// placeholder reply `replied_at` skips.
+pub fn last_said_in(path: &Path) -> Option<i64> {
+    newest_in(path, |text| {
+        text.lines().rev().find_map(|line| {
+            if event_of(line).is_some() {
+                return epoch_ms(&crate::json::field(line, "timestamp"));
+            }
+            replied_at(line)
+        })
+    })
+}
+
+/// When this line was written, if it is a reply of the model's in the
+/// conversation itself, in epoch milliseconds.
+///
+/// `<synthetic>` is the model Claude Code names on a reply it wrote itself, `No
+/// response requested.` above all, which a resume appends to a turn that was
+/// cut off. The date is the LAST one on the line: the record's own comes after
+/// its message, and a tool call in that can carry a `timestamp` of its own.
+fn replied_at(line: &str) -> Option<i64> {
+    if !line.contains("\"type\":\"assistant\"")
+        || line.contains("\"isSidechain\":true")
+        || line.contains("\"model\":\"<synthetic>\"")
+    {
+        return None;
+    }
+    let (_, at) = line.rsplit_once("\"timestamp\":\"")?;
+    epoch_ms(at.split('"').next()?)
+}
+
+/// What `find` makes of the end of the file at `path`: its last 64 KB, and
+/// further back, up to `REACH`, only when it finds nothing in those.
+fn newest_in<T>(path: &Path, find: impl Fn(&str) -> Option<T>) -> Option<T> {
     let len = std::fs::metadata(path).ok()?.len();
     for max in [TAIL, 1024 * 1024, REACH] {
-        if let Some(found) = last_event(&read_tail(path, max)?) {
+        if let Some(found) = find(&read_tail(path, max)?) {
             return Some(found);
         }
         if max >= len {
@@ -304,6 +353,42 @@ mod tests {
         // 15 bytes back lands inside "second line": that line goes, whole
         assert_eq!(read_tail(&f, 15).as_deref(), Some("third\n"));
         assert_eq!(read_tail(&dir.join("absent"), 10), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When a past conversation last said something: its last reply, where no turn
+    /// was closed after it, and nothing a resume writes on its own.
+    #[test]
+    fn a_conversation_is_dated_by_its_last_reply_or_turn_event() {
+        let dir = std::env::temp_dir().join(format!("taimux-said-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("t.jsonl");
+        let said = |lines: &[&str]| {
+            std::fs::write(&f, lines.join("\n")).unwrap();
+            last_said_in(&f)
+        };
+        let at = |t: &str| epoch_ms(t);
+        // a reply, whose tool call carries a date of its own before the record's
+        let reply = r#"{"isSidechain":false,"message":{"model":"claude-opus-5-6","role":"assistant","content":[{"type":"tool_use","input":{"timestamp":"2020-01-01T00:00:00.000Z"}}]},"type":"assistant","timestamp":"2026-09-22T21:40:00.000Z"}"#;
+        let resumed = r#"{"isSidechain":false,"message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"No response requested."}]},"type":"assistant","timestamp":"2026-12-22T09:00:00.000Z"}"#;
+        let killed = NOTIFIED.replace("2026-09-22T16:53:07.499Z", "2026-12-22T09:00:00.000Z");
+        let aside = reply
+            .replace("\"isSidechain\":false", "\"isSidechain\":true")
+            .replace("21:40", "23:59");
+        // killed part way: the reply is later than the prompt that opened the turn
+        assert_eq!(
+            said(&[TYPED, reply, r#"{"type":"cost-state"}"#]),
+            at("2026-09-22T21:40:00.000Z")
+        );
+        // …and resumed since, which says nothing
+        assert_eq!(
+            said(&[TYPED, reply, &aside, resumed, &killed]),
+            at("2026-09-22T21:40:00.000Z")
+        );
+        // closed properly, the end of the turn
+        assert_eq!(said(&[TYPED, DURATION]), at("2026-09-22T21:31:20.977Z"));
+        // nothing said at all: the caller falls back to the file's own date
+        assert_eq!(said(&[r#"{"type":"mode"}"#, &killed]), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

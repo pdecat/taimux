@@ -589,11 +589,10 @@ fn restart_main(run: &RestartRun) -> i32 {
                 // behind the installed one, so it is the one reported.
                 let mut worker = None;
                 for _ in 0..10 {
-                    worker = taimux_core::status::of(pid, &|| {
-                        taimux_core::tmux::capture(&g.pane).unwrap_or_default()
-                    })
-                    .filter(|o| o.via.elsewhere() && o.pid > 0)
-                    .map(|o| o.pid);
+                    worker =
+                        taimux_core::status::of(pid, &|| taimux_core::status::Seen::on(&g.pane))
+                            .filter(|o| o.via.elsewhere() && o.pid > 0)
+                            .map(|o| o.pid);
                     if worker.is_some() {
                         break;
                     }
@@ -1157,7 +1156,7 @@ fn state_report(id: &str) -> i32 {
     }
     let screen = taimux_core::tmux::capture(id).unwrap_or_default();
     // First, since it is the answer wherever there is one: `state::reading`.
-    let own = taimux_core::status::of(pid, &|| screen.clone());
+    let own = taimux_core::status::of(pid, &|| taimux_core::status::Seen::with(id, screen.clone()));
     match &own {
         Some(o) => println!(
             "claude says {}{}, {}, conversation {}, from {}",

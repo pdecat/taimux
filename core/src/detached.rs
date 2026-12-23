@@ -181,7 +181,10 @@ pub fn detail(job: &str) -> Option<String> {
 ///
 /// `shown` holds the job ids the pane scan found on screen somewhere. The age
 /// stands where a pane's label would, as a past row's does, and `last` is when
-/// its transcript was last written, in milliseconds, for ctrl-s. The transcript
+/// it last said something, in milliseconds, for ctrl-s: not when its transcript
+/// was last written, which a respawn does with nothing said (see
+/// `turn::last_said_in`). One that has said nothing yet goes by when it was
+/// started. The transcript
 /// is a field no other row has, for the search: see `indexed`.
 pub fn rows(jobs: &[Job], shown: &HashSet<String>, now: i64) -> String {
     let mut prober = crate::version::Prober::new();
@@ -190,10 +193,8 @@ pub fn rows(jobs: &[Job], shown: &HashSet<String>, now: i64) -> String {
         let tr = j.transcript();
         let last = tr
             .as_ref()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(j.started_at, |d| d.as_millis() as i64);
+            .and_then(|p| crate::turn::last_said_in(p))
+            .unwrap_or(j.started_at);
         // Only a worker has a version to report: a parked job runs nothing,
         // and attaching it starts whichever release agent view runs then.
         let ver = if j.pid > 0 {
@@ -390,6 +391,41 @@ mod tests {
             ["-", "-", "-"],
             "on no pane, no worker, and nothing said yet"
         );
+    }
+
+    /// A row is dated by its conversation's last reply, whatever has been written
+    /// to the transcript since.
+    #[test]
+    fn a_row_is_dated_by_what_its_job_last_said() {
+        let _guard = crate::env::ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("taimux-bgsaid-{}", std::process::id()));
+        std::env::set_var("CLAUDE_CONFIG_DIR", &root);
+        let pdir = crate::conv::project_dir_for("/w");
+        std::fs::create_dir_all(&pdir).unwrap();
+        // written just now, and last spoken in months ago
+        std::fs::write(
+            pdir.join("5e551017.jsonl"),
+            concat!(
+                r#"{"type":"assistant","message":{"model":"m"},"timestamp":"2026-09-22T21:40:00.000Z"}"#,
+                "\n",
+                r#"{"type":"cost-state"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let job = Job {
+            id: "aaaaaaaa".into(),
+            state: "blocked".into(),
+            session_id: "5e551017".into(),
+            cwd: "/w".into(),
+            started_at: 1_000,
+            ..Job::default()
+        };
+        let rows = rows(&[job], &HashSet::new(), 4_000);
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&root);
+        let at = crate::turn::epoch_ms("2026-09-22T21:40:00.000Z").unwrap();
+        assert_eq!(rows.split('\t').nth(8), Some(at.to_string().as_str()));
     }
 
     /// A row says where its text is filed, which is not under its own id: the

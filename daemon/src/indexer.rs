@@ -199,7 +199,7 @@ pub fn index_one(id: &str, agent: &str, key: &str) -> bool {
 /// unresolved.
 ///
 /// The transcript is that of the session the pane SHOWS, which for agent view's
-/// clients is one another process runs, named only by the screen: see
+/// clients is one another process runs, named only by what the pane shows: see
 /// `conv::shown_in_pane`. The capture is taken for those panes alone.
 pub fn live_transcripts(rows: &str) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
@@ -210,8 +210,8 @@ pub fn live_transcripts(rows: &str) -> Vec<(String, PathBuf)> {
         }
         let (id, cwd) = (f[0], f[2]);
         let pid: i32 = f[4].parse().unwrap_or(0);
-        let screen = || taimux_core::tmux::capture(id).unwrap_or_default();
-        if let Some(tr) = conv::shown_in_pane(id, cwd, pid, &screen) {
+        let seen = || taimux_core::status::Seen::on(id);
+        if let Some(tr) = conv::shown_in_pane(id, cwd, pid, &seen) {
             out.push((id.to_string(), tr));
         }
     }
@@ -248,12 +248,16 @@ pub fn live_threads(rows: &str) -> Vec<(String, String, String)> {
     found.into_iter().filter(|(_, _, s)| seen[s] == 1).collect()
 }
 
-/// A conversation's four cached fields, tab-separated, as the cache spells them.
-fn fields(m: &taimux_core::agents::Meta) -> String {
-    format!("{}\t{}\t{}\t{}", m.cwd, m.version, m.title, m.src)
+/// What a conversation says about itself, tab-separated, as the cache spells it:
+/// its four `meta` fields, then when it last said something.
+fn fields(m: &taimux_core::agents::Meta, said: i64) -> String {
+    format!("{}\t{}\t{}\t{}\t{}", m.cwd, m.version, m.title, m.src, said)
 }
 
-/// Every conversation every agent has, newest first.
+/// Every conversation every agent has, the last one touched first.
+///
+/// That is the order the cap keeps them in and nothing more: the list sorts on
+/// when each last SAID something (`agents::said`), which takes reading them.
 ///
 /// **Uncapped.** There used to be a cap of 200 here, and the argument for it was
 /// that the corpus only grows: Claude Code's own cleanup is set to ten years on
@@ -316,7 +320,10 @@ pub fn sessions_scan(live: &[(String, PathBuf)], others: &[(String, String, Stri
     for e in index::sessions() {
         known.insert(
             format!("{} {} {}", e.mtime, e.agent, e.key),
-            format!("{}\t{}\t{}\t{}", e.cwd, e.version, e.title, e.src),
+            format!(
+                "{}\t{}\t{}\t{}\t{}",
+                e.cwd, e.version, e.title, e.src, e.said
+            ),
         );
     }
 
@@ -337,7 +344,10 @@ pub fn sessions_scan(live: &[(String, PathBuf)], others: &[(String, String, Stri
             known
                 .get(&format!("{} {} {}", p.mtime, p.agent, p.key))
                 .cloned()
-                .or_else(|| p.meta.as_ref().map(fields))
+                .or_else(|| {
+                    let m = p.meta.as_ref()?;
+                    Some(fields(m, taimux_core::agents::said(p)))
+                })
         })
         .collect();
     let lines: Vec<std::sync::Mutex<Option<String>>> =
@@ -355,7 +365,7 @@ pub fn sessions_scan(live: &[(String, PathBuf)], others: &[(String, String, Stri
                 }
                 let m = taimux_core::agents::meta(past.agent, &past.key);
                 if let Ok(mut slot) = lines_ref[i].lock() {
-                    *slot = Some(fields(&m));
+                    *slot = Some(fields(&m, taimux_core::agents::said(past)));
                 }
             });
         }
@@ -366,7 +376,11 @@ pub fn sessions_scan(live: &[(String, PathBuf)], others: &[(String, String, Stri
     // pane it runs in are both known, for every agent alike.
     let mut on_panes: Vec<(String, String, String)> = Vec::new();
     for (past, line) in all.iter().zip(lines) {
-        let meta = line.into_inner().ok().flatten().unwrap_or_default();
+        let meta = line
+            .into_inner()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| fields(&Default::default(), past.mtime));
         let pane = pane_of(past.agent, &past.key);
         if pane.starts_with('%') {
             on_panes.push((pane.clone(), past.agent.to_string(), past.key.clone()));

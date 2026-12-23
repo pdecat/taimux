@@ -15,11 +15,12 @@
 //! | agy | `~/.gemini/antigravity-cli/brain/<id>/…/transcript.jsonl` | JSONL |
 //! | opencode | `~/.local/share/opencode/opencode.db` | SQLite |
 //!
-//! Each answers the same five questions, and the callers (the indexer, the row
+//! Each answers the same six questions, and the callers (the indexer, the row
 //! builder, the preview, the handoff) ask them without knowing which agent they
 //! are talking to:
 //!
-//! - **`discover`**: which conversations exist, and when each last said anything.
+//! - **`discover`**: which conversations exist, and when each was last touched.
+//! - **`said`**: when it last said anything, which is not the same moment.
 //! - **`meta`**: the directory, the version and the title a row shows.
 //! - **`prose`**: the searchable text, incrementally where the store allows it.
 //! - **`turns`**: the last few things said, for the preview and the handoff.
@@ -49,11 +50,14 @@ use std::path::Path;
 pub const KNOWN: [&str; 5] = ["claude", "codex", "gemini", "opencode", "agy"];
 
 /// One past conversation: which tool wrote it, what that tool calls it, and when
-/// it last said anything.
+/// its store last changed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Past {
     pub agent: &'static str,
     pub key: String,
+    /// What the cache is keyed on, in epoch seconds: a conversation whose store
+    /// has not changed since the last pass is not read again. NOT when it last
+    /// said something, which is `said`.
     pub mtime: i64,
     /// What a row says about it, when the store handed that over for free.
     ///
@@ -128,6 +132,20 @@ pub fn meta(agent: &str, key: &str) -> Meta {
         crate::atuin::AGENT => crate::atuin::meta(key),
         _ => Meta::default(),
     }
+}
+
+/// When a conversation last said something, in epoch seconds: what the past list
+/// is dated and sorted by.
+///
+/// Claude's transcript says, and has to be asked, because resuming one touches
+/// the file with nothing said: see `turn::last_said_in`. The others go by when
+/// their store last changed, as does a transcript with no reply in it.
+pub fn said(past: &Past) -> i64 {
+    match past.agent {
+        "claude" => crate::turn::last_said_in(Path::new(&past.key)).map(|ms| ms / 1000),
+        _ => None,
+    }
+    .unwrap_or(past.mtime)
 }
 
 /// What "unchanged since the last pass" means for one conversation, asked as

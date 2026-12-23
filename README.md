@@ -205,6 +205,9 @@ same reason the transcript is read back as far as its last turn, up to 8 MB,
 when its last 64 KB hold none: every resume appends a few KB of bookkeeping with
 no timestamp, so a session restarted often enough has nothing else there, and
 reading only that far put it at the top of the list after every restart. A
+session part way through a turn is dated by the prompt that opened it, so
+working sessions do not trade places while you look, until it stops to ask you
+something: then it is dated by the question, and comes up. A
 pane that only shows a background session (`claude attach <id>`, agent view
 itself as `claude agents`, or one whose conversation was moved into the
 background) is dated by that session's own transcript: an attach client writes no hook line, and without that it went out
@@ -283,7 +286,11 @@ does:
   screen. Read by its own file, it was no session, and one working in plain
   sight went out with no date and sank to the bottom of the by-date list
   (2.1.348). A pane showing the list itself, or a session whose name is not
-  drawn, shows no session.
+  drawn, shows no session. Scrolled up, the screen names nothing, the named rule
+  being at the bottom of it, and the pane's title stands in: agent view titles
+  the pane with the name of the session it shows, and with `claude agents` on its
+  list. Without that, a pane scrolled away from an open question was listed idle,
+  with no date, under everything else (2.1.357).
 - **An unfamiliar file is asked about the documented way.** The file is not an
   interface Claude Code documents; `claude agents --json` is, and reads the same
   store. So a file this does not recognise, one with no `status` in it, is looked
@@ -1374,7 +1381,13 @@ Tuesday is what was said, not where it ran.
 ### Newest first, or best match first
 
 The list opens **newest first**, and typing keeps what it matches in date
-order, since every list opens [by date](#what-a-session-is-doing). Ranking the
+order, since every list opens [by date](#what-a-session-is-doing). For a claude
+conversation that date, and the age on its row, is when it **last said
+something**: its last reply, or the end of its last turn. It is not when its file
+last changed, because every resume appends to the transcript with nothing said,
+which used to bring a conversation from September up as yesterday's. The other
+agents go by when their store last changed, and a conversation atuin recorded on
+another host by the date atuin gives it. Ranking the
 matches **best match first** instead, the way fzf does, scatters them across
 the months on this list: search for a word from last week and the conversation
 you want can sit under older ones that happen to match it more tightly.

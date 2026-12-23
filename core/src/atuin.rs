@@ -419,6 +419,7 @@ fn listed(all: &[Thread], local: &HashSet<String>) -> Vec<Session> {
         .filter(|t| t.kind != "subagent" && !local.contains(&t.session))
         .map(|t| Session {
             mtime: t.mtime,
+            said: t.mtime,
             pane: "-".into(),
             agent: AGENT.into(),
             key: t.id.clone(),
@@ -1182,6 +1183,7 @@ mod tests {
         let (oc, sub) = (at("ses_local"), at("agent-a1d6"));
         let here = |agent: &str, key: &str, mtime: i64, pane: &str| Session {
             mtime,
+            said: mtime,
             pane: pane.into(),
             agent: agent.into(),
             key: key.into(),
