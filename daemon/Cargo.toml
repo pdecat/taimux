@@ -9,7 +9,7 @@
 # path draws anything.
 [package]
 name = "taimux-daemon"
-version = "0.40.2"
+version = "0.40.3"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
