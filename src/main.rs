@@ -2027,6 +2027,9 @@ fn main() {
                 with_background: a.iter().any(|x| x == "--with-background"),
                 panes: a.iter().any(|x| x == "--panes"),
                 local: a.iter().any(|x| x == "--local"),
+                // The age column, only for a caller that says what time it is:
+                // the golden file predates it.
+                now: flag("--now").and_then(|n| n.parse().ok()).unwrap_or(0),
                 query: &query,
                 snips: pairs("TAIMUX_SNIPS"),
                 ptitles: pairs("TAIMUX_PTITLES"),

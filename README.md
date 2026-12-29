@@ -557,6 +557,13 @@ columns are, not of the summaries, so it does not come and go as sessions rename
 themselves. Shown, it is part of the row like the rest: type `o5.5` to list the
 sessions still on that model.
 
+At the very end of the row, on the same terms, is **how long ago the session last
+spoke**: `28m`, `5h`, `44d`. It is the date the lists are sorted
+[by](#what-a-session-is-doing), so the order can be read off the rows. In a window
+too narrow for both it goes before the model does. The past sessions and the
+background ones not attached say it on the left instead, where a pane's label
+would be.
+
 Other agents have none, nor has a [past session](#past-sessions). Another host's
 sessions have it once its taimux knows to send it.
 

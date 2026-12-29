@@ -416,6 +416,11 @@ pub struct Input<'a> {
     /// A filter over the rows in hand rather than a reason not to fetch them, so
     /// that switching back is a rebuild and not a round of ssh.
     pub local: bool,
+    /// Now, in epoch seconds, for the column saying how long ago each session
+    /// last said something: the date the by-date order sorts on, so an order that
+    /// looks wrong can be read off the rows. 0 leaves the column out, for the
+    /// lists whose label is that age already.
+    pub now: i64,
     pub query: &'a str,
     /// pane id to the snippet of what that session said, when searching.
     ///
@@ -621,6 +626,23 @@ pub fn build(lines: &str, input: &Input) -> Vec<Row> {
     if modw > 0 {
         tailw += 1 + modw;
     }
+    // How long ago each last spoke, at the very end, where it reads down the
+    // right edge. On the same terms as the model, and after it, so of the two it
+    // is the first to go in a narrow window.
+    let ages: Vec<String> = items
+        .iter()
+        .map(|i| match i.since {
+            Some(at) if input.now > 0 => taimux_core::index::age(at / 1000, input.now),
+            _ => String::new(),
+        })
+        .collect();
+    let mut agow = ages.iter().map(|a| vlen(a)).max().unwrap_or(0);
+    if input.width > 0 && summary_room(input.width, labelw, tailw + 1 + agow) < MODEL_SUMMARY {
+        agow = 0;
+    }
+    if agow > 0 {
+        tailw += 1 + agow;
+    }
 
     let mut out = Vec::new();
     for (i, it) in items.iter().enumerate() {
@@ -752,6 +774,11 @@ pub fn build(lines: &str, input: &Input) -> Vec<Row> {
                 }
                 cells.push(cell(spaces(modw - vlen(&it.model)), PLAIN));
             }
+            // Right-aligned, as the numbers they are.
+            if agow > 0 && !ages[i].is_empty() {
+                cells.push(cell(spaces(1 + agow - vlen(&ages[i])), PLAIN));
+                cells.push(cell(ages[i].clone(), PATH));
+            }
         }
         trim_trailing(&mut cells);
         cells.retain(|c| !c.text.is_empty());
@@ -845,6 +872,41 @@ mod tests {
     const THREE: &str = "%10\twork:1.1\t/home/p/proj/web\tclaude\t2.1.229\trun\t-\t◐ Refactor auth\n\
                          %11\tops:2.1\t/home/p\tgemini\t0.41.2\trun\t-\t⠂ tests\n\
                          %12\tops:3.1\t/home/p/longdir/another-very-long-project-name-here\tcodex\t\trun\t-\t◐ X";
+
+    /// How long ago each session last spoke reads down the right edge, is the
+    /// first column a narrower window drops, and is asked for by saying what
+    /// time it is.
+    #[test]
+    fn the_age_is_the_last_column_and_the_first_to_go() {
+        let now = 1_700_000_000;
+        let at = |ago: i64| (now - ago) * 1000;
+        let lines = format!(
+            "%1\tw:1.1\t/w/a\tclaude\t2.1.229\tidle\t-\tone\t{}\t-\t-\tO5.6/xh\n\
+             %2\tw:1.2\t/w/bb\tclaude\t2.1.229\tidle\t-\ttwo\t{}\t-\t-\tO5.6/h\n\
+             %3\tw:1.3\t/w/a\tcodex\t0.1.2\tidle\t-\tthree\t-\t-\t-\t-",
+            at(5 * 60),
+            at(44 * 86_400)
+        );
+        let plain = |width: usize, now: i64| -> Vec<String> {
+            let input = Input {
+                width,
+                now,
+                ..Default::default()
+            };
+            build(&lines, &input).iter().map(|r| r.plain()).collect()
+        };
+        let r = plain(160, now);
+        assert!(r[0].ends_with(" claude 2.1.229 O5.6/xh  5m"), "{r:?}");
+        assert!(r[1].ends_with(" claude 2.1.229 O5.6/h  44d"), "{r:?}");
+        assert!(r[2].ends_with("  codex   0.1.2"), "{r:?}");
+        assert_eq!((vlen(&r[0]), vlen(&r[1])), (160, 160), "flush right");
+        // one column short of room for it, the model stays and it goes
+        let both = 15 + 5 + 4 + 7 + 8 + 8 + 4 + MODEL_SUMMARY;
+        assert!(plain(both, now)[0].ends_with(" O5.6/xh  5m"));
+        assert!(plain(both - 1, now)[0].ends_with(" O5.6/xh"));
+        // asked by nobody, it is on no row
+        assert!(plain(160, 0)[0].ends_with(" O5.6/xh"));
+    }
 
     /// The model has a column where the summary keeps its room beside it, and
     /// none at all, on any row, where it does not.

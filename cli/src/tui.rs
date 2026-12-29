@@ -1861,6 +1861,12 @@ impl App {
                 // The one list that also holds the panes no session runs in.
                 panes: mode == Mode::Panes,
                 local,
+                // Those two lists say it on the left, where a pane's label goes.
+                now: if matches!(mode, Mode::Dead | Mode::Detached) {
+                    0
+                } else {
+                    now()
+                },
                 query: &self.query,
                 snips: self.snippets(mode),
                 // A live pane can publish no title at all: claude sets one at a
