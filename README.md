@@ -1368,7 +1368,9 @@ bring it back, but only if you can say *which* one, and by then you rarely can.
 
 Tab's last stop lists them, **across every agent**, but for the conversations
 of Claude Code [background sessions](#background-sessions-not-attached) agent
-view still runs or holds parked, which are not past:
+view still runs or holds parked, and for those open in a pane, here or, once
+`F10` shows them, [on another host](#sessions-on-other-hosts), none of which are
+past:
 
 ```
 past sessions                                                              712/712
@@ -1883,7 +1885,9 @@ said something (what the lists are sorted by date on), only to a picker that ask
 with `list --since`, and the tenth, whether a finished turn left work in flight
 (what the [background stop](#sessions-running-background-work) lists), only to
 one that asks with `--background`. The [model](#model-and-effort) is the twelfth,
-only with `--model`, after an eleventh that is always `-` there. `--panes` is asked the same way, and adds a
+only with `--model`, after an eleventh that is always `-` there, and the
+conversation the pane is on the thirteenth, only with `--session`: the asking
+picker leaves it off its [past list](#past-sessions). `--panes` is asked the same way, and adds a
 row for every pane running no agent, for the [every-pane list](#every-pane): a
 picker that predates it would show those rows in every list. A taimux too old to
 know a flag ignores it, and answers the fields it always did: its sessions are

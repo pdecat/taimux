@@ -257,7 +257,10 @@ pub struct Source {
     /// fork in it, and it is what Tab's last stop shows the instant you land on
     /// it. Nothing here has ever been slow, and making it async would mean
     /// showing pane rows under the "past sessions" label while it arrived.
-    pub ended: Option<Box<dyn Fn() -> String>>,
+    ///
+    /// It is given the conversations open in a pane on another host, and whether
+    /// that host's rows are off: see `index::dead_rows`.
+    pub ended: Option<Ended>,
     /// The rows of agent view's background sessions no pane shows, given the
     /// pane scan that says which ones a pane does show (`detached::rows`), or
     /// nothing where agent view has never run a job here. Called on the refresh
@@ -584,9 +587,14 @@ fn resize_enabled() -> bool {
 /// The ended-sessions list, or nothing where the sessions cache is turned off.
 /// `Source.ended` being None is what takes that mode out of the Tab cycle, so
 /// the decision is made once, here.
-pub fn ended_source() -> Option<Box<dyn Fn() -> String>> {
-    sessions_enabled().then(|| Box::new(|| index::dead_rows(now())) as Box<dyn Fn() -> String>)
+pub fn ended_source() -> Option<Ended> {
+    sessions_enabled().then(|| {
+        Box::new(|open: &HashSet<String>, local| index::dead_rows(now(), open, local)) as Ended
+    })
 }
+
+/// What reads the ended-sessions list: see `Source::ended`.
+pub type Ended = Box<dyn Fn(&HashSet<String>, bool) -> String>;
 
 fn now() -> i64 {
     std::time::SystemTime::now()
@@ -1540,7 +1548,13 @@ impl App {
     /// loop does goes through `start_refresh` instead.
     fn fetch(&mut self) {
         if self.mode == Mode::Dead {
-            self.past = self.src.ended.as_ref().map(|f| f()).unwrap_or_default();
+            // Off the last scan. Reopened straight onto this list by a resize
+            // there has been none, and it is whole until the next look.
+            let open = taimux_core::panes::open_elsewhere(&self.tsv);
+            self.past = match &self.src.ended {
+                Some(f) => f(&open, self.local),
+                None => String::new(),
+            };
             // What an empty past list points at (`detached_hits`). The listing
             // is the one the rows just made were filtered by, cached.
             self.load_detached();
@@ -2534,6 +2548,10 @@ pub fn run(src: Source) -> std::io::Result<Outcome> {
                     // second press shows them at once.
                     KeyCode::Char('f') if ctrl => {
                         app.local = !app.local;
+                        // What the past list leaves out hangs on it.
+                        if app.mode == Mode::Dead {
+                            app.fetch();
+                        }
                         app.rebuild();
                     }
                     // ctrl-/ reaches a terminal as several different bytes, so
@@ -3824,12 +3842,36 @@ mod tests {
 
     fn app_past(query: &str) -> App {
         let mut a = app(THREE);
-        a.src.ended = Some(Box::new(|| PAST.to_string()));
+        a.src.ended = Some(Box::new(|_, _| PAST.to_string()));
         a.mode = Mode::Dead;
         a.query = query.into();
         a.fetch();
         a.rebuild();
         a
+    }
+
+    /// The past list is told which conversations the last scan saw in a pane on
+    /// another host, never this one's, and whether those rows are off.
+    #[test]
+    fn the_past_list_is_told_what_is_open_elsewhere() {
+        let mut a = app(THREE);
+        a.src.ended = Some(Box::new(|open, local| {
+            let mut open: Vec<&str> = open.iter().map(String::as_str).collect();
+            open.sort();
+            format!("dead:claude:/n\t1m\t/\tclaude\t1\tdead\t-\t{open:?} {local}")
+        }));
+        let row = "w:1.1\t/w\tclaude\t2.1\tidle\t-\tt\t5\t-\t-\t-";
+        a.tsv = format!("%1\t{row}\there\nha:%1\t{row}\tthere\nha:%2\t{row}\n");
+        a.mode = Mode::Dead;
+        for local in [true, false] {
+            a.local = local;
+            a.fetch();
+            assert!(
+                a.past.ends_with(&format!("[\"there\"] {local}")),
+                "{}",
+                a.past
+            );
+        }
     }
 
     /// The reason for the key. A query ranks the past list best match first,
@@ -3917,7 +3959,7 @@ mod tests {
     #[test]
     fn an_empty_past_list_counts_the_unattached_background_sessions_too() {
         let mut a = app(THREE);
-        a.src.ended = Some(Box::new(|| PAST.to_string()));
+        a.src.ended = Some(Box::new(|_, _| PAST.to_string()));
         a.src.detached = Some(Arc::new(|tsv: &str| {
             let shown = taimux_core::detached::shown(tsv);
             ["aaaaaaaa", "bbbbbbbb"]
@@ -4088,7 +4130,7 @@ mod tests {
     #[test]
     fn a_scan_that_lands_after_tab_leaves_the_past_list_alone() {
         let mut a = app(THREE);
-        a.src.ended = Some(Box::new(|| PAST.to_string()));
+        a.src.ended = Some(Box::new(|_, _| PAST.to_string()));
         a.src.fetch = Arc::new(|| {
             std::thread::sleep(Duration::from_millis(150));
             THREE.to_string()
@@ -4132,7 +4174,7 @@ mod tests {
         assert!(a.searching(), "a live list searches what was said");
         a.toggle_search();
         assert!(!a.searching(), "ctrl-t turns it off there");
-        a.src.ended = Some(Box::new(|| PAST.to_string()));
+        a.src.ended = Some(Box::new(|_, _| PAST.to_string()));
         a.step_mode(true); // shift-tab from the first stop is the past list
         assert!(a.searching(), "…leaving the past list searching");
         a.toggle_search();

@@ -409,7 +409,13 @@ pub fn age(then: i64, now: i64) -> String {
 /// publish, and claude is the only one that does. That asymmetry is the whole
 /// reason this list is "past sessions" rather than "ended" ones: it is the
 /// history, and a conversation you happen to be in is still part of it.
-pub fn dead_rows(now: i64) -> String {
+///
+/// `open` holds the claude conversations open in a pane on another host, by
+/// session id (`panes::open_elsewhere`). atuin has them on this list too, and
+/// with every host's rows on they were nine of its first twelve, each one also
+/// on the live lists. `local` says those rows are off, and then a conversation
+/// recorded here stays: nothing else on screen would show it.
+pub fn dead_rows(now: i64, open: &HashSet<String>, local: bool) -> String {
     if !sessions_file().is_file() {
         // The indexer runs behind the picker, so the first time this mode is
         // opened after a boot it can genuinely have nothing to say. Better that
@@ -427,11 +433,6 @@ pub fn dead_rows(now: i64) -> String {
         .into_iter()
         .filter(|e| e.pane == "-" && !of_a_job(e, &jobs))
         .collect();
-    let keys: Vec<(String, String)> = all
-        .iter()
-        .map(|e| (e.agent.clone(), e.key.clone()))
-        .collect();
-    let parent = crate::atuin::parents(&keys);
     // Asked only where there is an atuin row to place: it costs this host's
     // atuin id, which is a run of atuin the first time a process asks.
     let far = if all.iter().any(|e| e.agent == crate::atuin::AGENT) {
@@ -439,7 +440,43 @@ pub fn dead_rows(now: i64) -> String {
     } else {
         HashSet::new()
     };
+    let all = if open.is_empty() {
+        all
+    } else {
+        not_open(all, open, &crate::atuin::session_ids(), &far, local)
+    };
+    let keys: Vec<(String, String)> = all
+        .iter()
+        .map(|e| (e.agent.clone(), e.key.clone()))
+        .collect();
+    let parent = crate::atuin::parents(&keys);
     past_rows(all, &parent, &crate::atuin::host_labels(), &far, now)
+}
+
+/// The past sessions without the ones `open` says are in a pane on another host:
+/// see `dead_rows`. `ids` gives the session behind each atuin row, which is keyed
+/// by atuin's own id for it, and `far` the atuin rows recorded elsewhere.
+///
+/// Taken out before the tree is built, as one open here is, so a fork of one
+/// stands on its own.
+fn not_open(
+    all: Vec<Session>,
+    open: &HashSet<String>,
+    ids: &HashMap<String, String>,
+    far: &HashSet<String>,
+    local: bool,
+) -> Vec<Session> {
+    all.into_iter()
+        .filter(|e| {
+            let id = if e.agent == crate::atuin::AGENT {
+                ids.get(&e.key).cloned()
+            } else {
+                crate::atuin::thread_id(&e.agent, &e.key)
+            };
+            let there = id.is_some_and(|id| open.contains(&id));
+            !there || (local && !far.contains(&e.key))
+        })
+        .collect()
 }
 
 /// Whether a past row is the conversation of an active background job, which
@@ -722,6 +759,46 @@ mod tests {
         let first: Vec<&str> = rows.lines().next().unwrap().split('\t').collect();
         assert_eq!(first.len(), 9);
         assert_eq!(first[8], ((now - 60) * 1000).to_string());
+    }
+
+    /// A conversation open on another host is on the live lists, so not here:
+    /// neither atuin's row for it nor a copy this disk has. With the other hosts'
+    /// rows off, one recorded here stays, since nothing else would show it.
+    #[test]
+    fn a_conversation_open_on_another_host_is_not_a_past_one() {
+        let atuin = |key: &str| Session {
+            agent: crate::atuin::AGENT.into(),
+            ..sess(1, "-", key)
+        };
+        let all = || {
+            vec![
+                sess(1, "-", "/p/5e551017.jsonl"),
+                sess(1, "-", "/p/0ther.jsonl"),
+                atuin("t-there"),
+                atuin("t-here"),
+                atuin("t-closed"),
+            ]
+        };
+        let open: HashSet<String> = ["5e551017", "aaaa", "bbbb"].map(String::from).into();
+        let ids = [
+            ("t-there", "aaaa"),
+            ("t-here", "bbbb"),
+            ("t-closed", "cccc"),
+        ]
+        .map(|(t, s)| (t.to_string(), s.to_string()))
+        .into();
+        let far: HashSet<String> = ["t-there", "t-closed"].map(String::from).into();
+        let left = |local| -> Vec<String> {
+            not_open(all(), &open, &ids, &far, local)
+                .into_iter()
+                .map(|e| e.key)
+                .collect()
+        };
+        assert_eq!(left(false), ["/p/0ther.jsonl", "t-closed"]);
+        assert_eq!(
+            left(true),
+            ["/p/5e551017.jsonl", "/p/0ther.jsonl", "t-here", "t-closed"]
+        );
     }
 
     /// Resuming a conversation touches its transcript with nothing said, so one

@@ -58,7 +58,7 @@ const INDEX_DUMP_CMD: &str = "index-dump";
 
 /// What `fetch` asks a remote host for: its rows, with the ninth field saying
 /// when each session last said something, the tenth whether it left work in
-/// flight and the twelfth which model it is on.
+/// flight, the twelfth which model it is on and the thirteenth which conversation.
 ///
 /// A taimux too old to know a flag ignores it and answers the fields the others
 /// ask for, down to the eight it always did, since `list` read no arguments
@@ -69,7 +69,7 @@ const INDEX_DUMP_CMD: &str = "index-dump";
 /// `pane`, for the every-pane list. A host too old to know it answers with its
 /// agent rows alone, so its plain panes are missing from that one list and
 /// nothing else changes.
-const LIST_CMD: &str = "list --since --background --model --panes";
+const LIST_CMD: &str = "list --since --background --model --session --panes";
 
 /// The far side's tmux client that sits in OUR ssh pane, as a shell snippet
 /// printing `<client> <its current pane>`, or nothing.
@@ -414,9 +414,9 @@ pub fn render(host: &str, dir: &Path) -> String {
             // Eight fields from a host that predates `--since`, nine from one
             // that predates `--background`, ten from one that predates
             // `--model` and for a pane with no agent, twelve from one that
-            // answered them all. Anything else is a shape this build cannot
-            // read.
-            if matches!(line.split('\t').count(), 8..=10 | 12) {
+            // predates `--session`, thirteen from one that answered them all.
+            // Anything else is a shape this build cannot read.
+            if matches!(line.split('\t').count(), 8..=10 | 12 | 13) {
                 s.push_str(&format!("{}:{}\n", host, line));
             } else {
                 bad += 1;

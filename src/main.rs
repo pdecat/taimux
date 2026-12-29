@@ -1011,10 +1011,16 @@ fn sh_quote(s: &str) -> String {
 }
 
 /// How many fields `list` was asked for: the ninth with `taimux list --since`,
-/// the tenth with `--background`, the twelfth with `--model`. See `panes::wire`.
+/// the tenth with `--background`, the twelfth with `--model`, the thirteenth with
+/// `--session`. See `panes::wire`.
 fn fields_asked() -> usize {
     let asked = |flag: &str| std::env::args().skip(2).any(|a| a == flag);
-    taimux_core::panes::wire_fields(asked("--since"), asked("--background"), asked("--model"))
+    taimux_core::panes::wire_fields(
+        asked("--since"),
+        asked("--background"),
+        asked("--model"),
+        asked("--session"),
+    )
 }
 
 /// `list` as asked: the agent rows alone, or with `--panes` every pane on this
@@ -1981,7 +1987,10 @@ fn main() {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            print!("{}", taimux_core::index::dead_rows(now));
+            print!(
+                "{}",
+                taimux_core::index::dead_rows(now, &Default::default(), true)
+            );
             0
         }
         // The laid-out picker rows, in the exact bytes the awk prints, read from

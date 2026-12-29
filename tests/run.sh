@@ -901,6 +901,9 @@ if [ -x "$WBIN" ]; then
     # The twelfth, the model it is on, likewise, after an eleventh sent empty.
     eq "…and twelve for one that asks with --model" "12" \
        "$("$WBIN" list --since --background --model 2>&1 | awk -F'\t' '{print NF; exit}')"
+    # The thirteenth, the conversation it is on, likewise.
+    eq "…and thirteen for one that asks with --session" "13" \
+       "$("$WBIN" list --session 2>&1 | awk -F'\t' '{print NF; exit}')"
   else
     skip "no agent panes on this machine to shape-check"
   fi

@@ -6,7 +6,7 @@
 //! it could replace it.
 
 use crate::proc::Foreground;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The agent a foreground argv names, or None.
 ///
@@ -315,12 +315,14 @@ pub fn with_panes(rows: &str, panes: &[Listed]) -> String {
 
 // ---- moved out of main.rs: composing the rows a pane scan turns into.
 /// The full row the picker consumes:
-///   pane_id \t target \t cwd \t agent \t version \t state \t mode \t title \t last \t bg \t job \t model
+///   pane_id \t target \t cwd \t agent \t version \t state \t mode \t title \t last \t bg \t job \t model \t session
 ///
 /// `job` is the agent view background job the pane shows, or `-`: what the list
 /// of background sessions no pane shows leaves out (see `detached`). It is
 /// this host's alone and `wire` never sends it. `model` is the one the session is
 /// on and its effort, `O5.6/xh` (see `model`), or `-`: only claude's is read.
+/// `session` is the id of the conversation it is on, or `-`, likewise: another
+/// host's picker leaves it off its past list by that (see `open_elsewhere`).
 ///
 /// `last` is when the session last said something, in epoch milliseconds (see
 /// `hook::last_said`), or `-` where nothing tells: only claude reports it, and
@@ -504,19 +506,42 @@ pub fn last_said(
     turn.max(own.and_then(|o| o.asked_at()))
 }
 
-/// The model the session a claude pane shows is on, as a row says it: that of
-/// the process running it, which is not the pane's own when the pane only shows
-/// a session another process runs.
-fn on_model(id: &str, pid: i32, own: Option<&crate::status::Own>) -> Option<String> {
-    let (transcript, pid) = match own.filter(|o| o.via.elsewhere()) {
-        Some(o) => (o.transcript()?, o.pid),
+/// The transcript of the session a claude pane shows, and the process running
+/// it, which is not the pane's own when the pane only shows a session another
+/// process runs.
+fn session_of(
+    id: &str,
+    pid: i32,
+    own: Option<&crate::status::Own>,
+) -> Option<(std::path::PathBuf, i32)> {
+    match own.filter(|o| o.via.elsewhere()) {
+        Some(o) => {
+            let t = o
+                .transcript()
+                .or_else(|| crate::conv::transcript_by_id(&o.session_id))?;
+            Some((t, o.pid))
+        }
         None => {
             let cwd = std::fs::read_link(format!("/proc/{}/cwd", pid)).ok()?;
             let found = crate::conv::resolve_from_pane(id, &cwd.to_string_lossy(), pid)?;
-            (found.transcript, pid)
+            Some((found.transcript, pid))
         }
-    };
-    crate::model::of_session(&transcript, pid).map(|r| r.short())
+    }
+}
+
+/// The conversations open in a pane on another host, by session id, off the rows
+/// of a picker's scan: what the past list leaves out, since each has a row of
+/// its own on the live lists. A host too old to say names none.
+pub fn open_elsewhere(tsv: &str) -> HashSet<String> {
+    tsv.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let (_, pane) = f[0].split_once(':')?;
+            let session = *f.get(12)?;
+            (pane.starts_with('%') && session != "-" && !session.is_empty())
+                .then(|| session.to_string())
+        })
+        .collect()
 }
 
 /// The full row for one pane, without its line end, or None when it runs no
@@ -590,12 +615,20 @@ fn row_of(
         .as_ref()
         .filter(|o| o.via.elsewhere() && !o.job.is_empty())
         .map_or("-", |o| o.job.as_str());
-    let model = (agent == "claude" && pid > 0)
-        .then(|| on_model(id, pid, own.as_ref()))
+    let on = (agent == "claude" && pid > 0)
+        .then(|| session_of(id, pid, own.as_ref()))
         .flatten();
+    let model = on
+        .as_ref()
+        .and_then(|(t, pid)| crate::model::of_session(t, *pid))
+        .map(|r| r.short());
+    let session = on
+        .as_ref()
+        .and_then(|(t, _)| t.file_stem())
+        .map(|s| s.to_string_lossy().into_owned());
 
     Some(format!(
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         id,
         target,
         cwd,
@@ -607,15 +640,18 @@ fn row_of(
         last,
         bg,
         job,
-        model.as_deref().unwrap_or("-")
+        model.as_deref().unwrap_or("-"),
+        session.as_deref().unwrap_or("-")
     ))
 }
 
 /// How many fields `taimux list` sends: the eight every taimux reads, the ninth
-/// for `--since`, the tenth for `--background`, and the twelfth for `--model`.
-/// Each brings the ones before it, since fields are read by position.
-pub fn wire_fields(since: bool, background: bool, model: bool) -> usize {
-    if model {
+/// for `--since`, the tenth for `--background`, the twelfth for `--model` and the
+/// thirteenth for `--session`. Each brings the ones before it, since fields are read by position.
+pub fn wire_fields(since: bool, background: bool, model: bool, session: bool) -> usize {
+    if session {
+        13
+    } else if model {
         12
     } else if background {
         10
@@ -887,25 +923,25 @@ mod tests {
     fn the_wire_carries_eight_fields_unless_more_are_asked_for() {
         let rows = "%1\tw:1.1\t/a\tclaude\t2.1\tidle\t-\tsome title\t1700000000000\tbg\n\
                     %2\tw:2.1\t/b\tcodex\t0.9\trun\t-\t\t-\t-\n";
-        let plain = wire(rows, wire_fields(false, false, false));
+        let plain = wire(rows, wire_fields(false, false, false, false));
         assert_eq!(
             plain,
             "%1\tw:1.1\t/a\tclaude\t2.1\tidle\t-\tsome title\n\
              %2\tw:2.1\t/b\tcodex\t0.9\trun\t-\t\n"
         );
         assert!(plain.lines().all(|l| l.split('\t').count() == 8));
-        let since = wire(rows, wire_fields(true, false, false));
+        let since = wire(rows, wire_fields(true, false, false, false));
         assert_eq!(
             since,
             "%1\tw:1.1\t/a\tclaude\t2.1\tidle\t-\tsome title\t1700000000000\n\
              %2\tw:2.1\t/b\tcodex\t0.9\trun\t-\t\t-\n"
         );
-        assert_eq!(wire(rows, wire_fields(true, true, false)), rows);
+        assert_eq!(wire(rows, wire_fields(true, true, false, false)), rows);
         // the tenth brings the ninth with it, being read by position
-        assert_eq!(wire(rows, wire_fields(false, true, false)), rows);
+        assert_eq!(wire(rows, wire_fields(false, true, false, false)), rows);
         // rows already in an older shape go through untouched
-        assert_eq!(wire(&plain, wire_fields(true, true, true)), plain);
-        assert_eq!(wire(&since, wire_fields(true, true, true)), since);
+        assert_eq!(wire(&plain, wire_fields(true, true, true, false)), plain);
+        assert_eq!(wire(&since, wire_fields(true, true, true, false)), since);
     }
 
     /// The twelfth goes only to a picker that asks, and the job before it to
@@ -915,16 +951,34 @@ mod tests {
         let row = "%1\tw:1.1\t/w\tclaude\t2.1\tidle\t-\tt\t5\tbg\td26c9184\tO5.6/xh\n";
         let ten = "%1\tw:1.1\t/w\tclaude\t2.1\tidle\t-\tt\t5\tbg";
         assert_eq!(
-            wire(row, wire_fields(true, true, false)),
+            wire(row, wire_fields(true, true, false, false)),
             format!("{ten}\n")
         );
-        let asked = wire_fields(true, true, true);
+        let asked = wire_fields(true, true, true, false);
         assert_eq!(wire(row, asked), format!("{ten}\t-\tO5.6/xh\n"));
         // a row held by the build before this one, a field short
         assert_eq!(
             wire(&format!("{ten}\td26c9184\n"), asked),
             format!("{ten}\t-\t-\n")
         );
+    }
+
+    /// Which conversation a pane is on goes to a picker that asks too, and only
+    /// another host's panes are what the past list is told about.
+    #[test]
+    fn the_session_is_sent_when_asked_for() {
+        let row = "%1\tw:1.1\t/w\tclaude\t2.1\tidle\t-\tt\t5\t-\td26c9184\tO5.6/xh\t8a011e50\n";
+        let twelve = "%1\tw:1.1\t/w\tclaude\t2.1\tidle\t-\tt\t5\t-\t-\tO5.6/xh";
+        assert_eq!(
+            wire(row, wire_fields(true, true, true, false)),
+            format!("{twelve}\n")
+        );
+        let asked = wire(row, wire_fields(true, true, true, true));
+        assert_eq!(asked, format!("{twelve}\t8a011e50\n"));
+        let scan = format!(
+            "{asked}ha:{asked}ha:{twelve}\nha:{twelve}\t-\nha:!\tha\t-\t-\t\tunknown\t-\tunreachable\n"
+        );
+        assert_eq!(open_elsewhere(&scan), ["8a011e50".to_string()].into());
     }
 
     fn live(p: &Pane) -> Option<String> {

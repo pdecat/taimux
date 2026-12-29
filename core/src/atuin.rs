@@ -736,6 +736,11 @@ fn elsewhere_of(threads: &[Thread], here: &str) -> HashSet<String> {
         .collect()
 }
 
+/// For every thread, by atuin id, the agent's own id for the session.
+pub fn session_ids() -> HashMap<String, String> {
+    all().into_iter().map(|t| (t.id, t.session)).collect()
+}
+
 /// For every thread whose host atuin names, by atuin id, the label its row
 /// shows where a version would be.
 pub fn host_labels() -> HashMap<String, String> {
