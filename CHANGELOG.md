@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.41.0](https://github.com/pdecat/taimux/compare/v0.40.3...v0.41.0) (2026-12-29)
+
+
+### Features
+
+* a live row ends with how long ago its session last spoke ([fec02c1](https://github.com/pdecat/taimux/commit/fec02c1266dfe7385799aaefc2ee47de8514d428))
+
+
+### Bug fixes
+
+* a run a schedule started no longer moves a session up the list ([5af985e](https://github.com/pdecat/taimux/commit/5af985efbf567fc09065eb43df17250dcb221cf0))
+* the past list leaves out conversations open on another host ([c7e9144](https://github.com/pdecat/taimux/commit/c7e914434f96636c9110fdbdbe6e9a4d7ae7923e))
+
 ## [0.40.3](https://github.com/pdecat/taimux/compare/v0.40.2...v0.40.3) (2026-12-23)
 
 
