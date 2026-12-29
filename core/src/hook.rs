@@ -384,9 +384,9 @@ pub fn hook_entry(pane_id: &str, pid: i32) -> Option<Entry> {
     })
 }
 
-/// When a session last said something, in epoch milliseconds: the newest record
-/// in its transcript that opened or closed a turn, which for a session idle at
-/// its prompt is its last message.
+/// When a session last said something, in epoch milliseconds: when a turn of its
+/// transcript last opened or closed, which for a session idle at its prompt is
+/// its last message. One a schedule opened does not count: `turn::last_turn_in`.
 ///
 /// The line's own mtime stands in only where the transcript has no answer. It is
 /// not the better reading when it is newer, because a line is rewritten without
@@ -394,8 +394,8 @@ pub fn hook_entry(pane_id: &str, pid: i32) -> Option<Entry> {
 /// sort on that would put every session a restart touched at the top. Which is
 /// also why the transcript is read past its tail when that holds no turn: the
 /// same resume appends bookkeeping that can fill it (see `turn::REACH`).
-pub fn last_said(line_at: i64, turn: Option<(crate::turn::Event, i64)>) -> i64 {
-    turn.map_or(line_at, |(_, at)| at)
+pub fn last_said(line_at: i64, turn: Option<i64>) -> i64 {
+    turn.unwrap_or(line_at)
 }
 
 /// The hook line, brought up to date by the session's transcript wherever the
@@ -414,7 +414,7 @@ pub fn current(pane_id: &str, pid: i32) -> Option<Entry> {
     if let Some(r) = crate::conv::resolve_from_pane(pane_id, &cwd, pid) {
         let turn = crate::turn::last_event_in(&r.transcript);
         e.state = crate::state::correct(&e.state, e.at, turn).to_string();
-        e.last = last_said(e.at, turn);
+        e.last = last_said(e.at, crate::turn::last_turn_in(&r.transcript));
     }
     Some(e)
 }
@@ -778,9 +778,8 @@ mod tests {
     /// it must not jump to the top of a list sorted by when sessions last spoke.
     #[test]
     fn the_last_message_is_the_transcripts_word_over_the_lines() {
-        use crate::turn::Event;
-        assert_eq!(last_said(5_000, Some((Event::Over, 3_000))), 3_000);
-        assert_eq!(last_said(1_000, Some((Event::Interrupt, 3_000))), 3_000);
+        assert_eq!(last_said(5_000, Some(3_000)), 3_000);
+        assert_eq!(last_said(1_000, Some(3_000)), 3_000);
         // …and the line only where the transcript gives no answer at all
         assert_eq!(last_said(5_000, None), 5_000);
     }

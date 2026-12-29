@@ -14,7 +14,7 @@
 //!   <the blob, one line, no tabs>
 //!
 //! sessions
-//!   sess <epoch> 3
+//!   sess <epoch> 4
 //!   <mtime> <pane|-> <agent> <key> <cwd> <version> <title> <t|p> <said>
 //! ```
 //!
@@ -26,7 +26,7 @@
 //! read it again; `said` is when it last said something, which is what the list
 //! shows and sorts on. Both are epoch seconds.
 //!
-//! The `3` on the sessions header is a format version, and the only thing that
+//! The `4` on the sessions header is a format version, and the only thing that
 //! reads it is the check that refuses an older file. There is nothing to migrate:
 //! this cache lives in `XDG_RUNTIME_DIR`, dies with the boot, and is rewritten
 //! whole on every pass, so a version taimux does not recognise is one pass of
@@ -314,7 +314,7 @@ pub struct Session {
 }
 
 /// The version of the cache format this build writes and will read.
-const FORMAT: &str = "3";
+const FORMAT: &str = "4";
 
 /// The header a sessions cache opens with.
 pub fn header(now: i64) -> String {

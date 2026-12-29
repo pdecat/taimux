@@ -1213,14 +1213,18 @@ fn state_report(id: &str) -> i32 {
     let cwd = std::fs::read_link(format!("/proc/{}/cwd", pid))
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let mut ended = None;
     match conv::resolve_from_pane(id, &cwd, pid) {
         Some(r) => match turn::last_event_in(&r.transcript) {
-            Some((ev, at)) => println!(
-                "transcript  {:?} {}, {}",
-                ev,
-                ago(at),
-                r.transcript.display()
-            ),
+            Some((ev, at)) => {
+                ended = (ev == turn::Event::Over).then_some(at);
+                println!(
+                    "transcript  {:?} {}, {}",
+                    ev,
+                    ago(at),
+                    r.transcript.display()
+                );
+            }
             None => println!(
                 "transcript  no turn opened or closed in its last {} MB, {}",
                 turn::REACH / (1024 * 1024),
@@ -1241,6 +1245,11 @@ fn state_report(id: &str) -> i32 {
     // What ctrl-s sorts the live lists on, so an order that looks wrong can be
     // read off here the way a state that looks wrong can.
     match taimux_core::panes::last_said(own.as_ref(), current.as_ref()) {
+        // The transcript line above it names a later moment, so say why.
+        Some(t) if ended.is_some_and(|e| e > t) => println!(
+            "last said   {}, a scheduled run since then not counting",
+            ago(t)
+        ),
         Some(t) => println!("last said   {}", ago(t)),
         None => println!("last said   not known: no hook line, and no turn in the transcript"),
     }

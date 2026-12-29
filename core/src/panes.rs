@@ -484,7 +484,8 @@ pub fn running(
 /// through one keeps its place while it works, and two working side by side do
 /// not trade places at every refresh. One that stops to ask has said something,
 /// though, and is dated by the question: 45 minutes into its turn, it otherwise
-/// sorted under a session that had been done for 40.
+/// sorted under a session that had been done for 40. A turn a schedule opened
+/// is no turn of anybody's and moves nothing, short of such a question.
 pub fn last_said(
     own: Option<&crate::status::Own>,
     hook: Option<&crate::hook::Entry>,
@@ -497,8 +498,7 @@ pub fn last_said(
             o.transcript()
                 .or_else(|| crate::conv::transcript_by_id(&o.session_id))
         })
-        .and_then(|t| crate::turn::last_event_in(&t))
-        .map(|(_, at)| at)
+        .and_then(|t| crate::turn::last_turn_in(&t))
         .or_else(|| hook.map(|e| e.last).filter(|&t| t > 0));
     // `None` is the smallest, so this is the later of the two, or the one there is
     turn.max(own.and_then(|o| o.asked_at()))

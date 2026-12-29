@@ -207,7 +207,12 @@ no timestamp, so a session restarted often enough has nothing else there, and
 reading only that far put it at the top of the list after every restart. A
 session part way through a turn is dated by the prompt that opened it, so
 working sessions do not trade places while you look, until it stops to ask you
-something: then it is dated by the question, and comes up. A
+something: then it is dated by the question, and comes up. **A run a schedule
+started does not count**, whether it is still going or done: a session keeping a
+daily watch wakes itself every morning, and would otherwise sit above the ones you
+were just in. If it stops to ask you something it comes up like any other, and
+from your answer on the turn counts. `taimux state <pane>` says when a run was
+left out. A
 pane that only shows a background session (`claude attach <id>`, agent view
 itself as `claude agents`, or one whose conversation was moved into the
 background) is dated by that session's own transcript: an attach client writes no hook line, and without that it went out
@@ -1383,7 +1388,8 @@ Tuesday is what was said, not where it ran.
 The list opens **newest first**, and typing keeps what it matches in date
 order, since every list opens [by date](#what-a-session-is-doing). For a claude
 conversation that date, and the age on its row, is when it **last said
-something**: its last reply, or the end of its last turn. It is not when its file
+something**: its last reply, or the end of its last turn, [scheduled
+runs](#what-a-session-is-doing) left out here too. It is not when its file
 last changed, because every resume appends to the transcript with nothing said,
 which used to bring a conversation from September up as yesterday's. The other
 agents go by when their store last changed, and a conversation atuin recorded on

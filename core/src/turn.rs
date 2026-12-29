@@ -152,28 +152,135 @@ pub fn last_event_in(path: &Path) -> Option<(Event, i64)> {
 }
 
 /// When the conversation in the transcript at `path` last said something, in
-/// epoch milliseconds: its newest turn event or reply, whichever is later.
+/// epoch milliseconds: what a PAST conversation, or a background one, is dated by.
 ///
-/// What a PAST conversation is dated by. Not the file's own mtime, which every
-/// resume moves by appending its bookkeeping (see `REACH`) with nothing said:
-/// of 829 conversations on one host, 450 were dated over an hour late by it and
-/// 238 over a day, one that ended in September reading as yesterday's.
+/// Not the file's own mtime, which every resume moves by appending its
+/// bookkeeping (see `REACH`) with nothing said: of 829 conversations on one host,
+/// 450 were dated over an hour late by it and 238 over a day, one that ended in
+/// September reading as yesterday's.
 ///
-/// The replies count here, where `last_event_in` leaves them out, because a
-/// past conversation can have ended without closing its turn (killed part way,
-/// or run headless, which records no turn at all), and its last reply is then
-/// the last thing it said. No other record will do: a resume does write some
-/// with a date on them, the report of a background task it killed and the
-/// placeholder reply `replied_at` skips.
+/// That is `last_turn_in` with the replies counted too, because a past
+/// conversation can have ended without closing its turn (killed part way, or run
+/// headless, which records no turn at all), and its last reply is then the last
+/// thing it said. No other record will do: a resume does write some with a date
+/// on them, the report of a background task it killed and the placeholder reply
+/// `replied_at` skips.
 pub fn last_said_in(path: &Path) -> Option<i64> {
-    newest_in(path, |text| {
-        text.lines().rev().find_map(|line| {
-            if event_of(line).is_some() {
-                return epoch_ms(&crate::json::field(line, "timestamp"));
+    dated_in(path, true)
+}
+
+/// When a turn of the conversation at `path` last opened or closed, or somebody
+/// last spoke in one, in epoch milliseconds: what a LIVE session is dated by.
+///
+/// **A turn a schedule opened does not count.** A session keeping a daily watch
+/// (`CronCreate`, `/loop`) wakes itself, looks, and goes back to its prompt, and
+/// dated by that it sorted second of fifteen every morning, six days after
+/// anyone had last spoken to it. What it asks while it is at it does count, being
+/// `Own::asked_at`'s to say, and so does whatever it is answered: the turn is
+/// somebody's from there on.
+pub fn last_turn_in(path: &Path) -> Option<i64> {
+    dated_in(path, false)
+}
+
+/// What one line says about whose turn it is and when, for `dated`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    /// Somebody spoke: a prompt, a message queued behind a running tool, an
+    /// answer to a question, an interrupt, or another session's message. The
+    /// turn is theirs from here on.
+    Spoken(i64),
+    /// Somebody typed a slash command. A turn it opens is theirs, but most open
+    /// none (`/model`, `/compact`, `/exit`) and say nothing, so it has no date to
+    /// give: a session is left where it was by one.
+    Command,
+    /// A schedule opened a turn.
+    Scheduled(i64),
+    /// A turn ended or, where replies count, the model replied in one.
+    Ended(i64),
+}
+
+/// The mark on one line, if any.
+///
+/// A background task reporting back, and Claude Code carrying a turn on by
+/// itself, open turns too and are no mark at all: they go on with whatever was
+/// running, so the turn stays whoever's that was.
+fn mark_of(line: &str, replies: bool) -> Option<Mark> {
+    if line.contains("\"isSidechain\":true") {
+        return None;
+    }
+    let at = || epoch_ms(&crate::json::field(line, "timestamp"));
+    match event_of(line) {
+        Some(Event::Over) => return at().map(Mark::Ended),
+        Some(Event::Prompt | Event::Interrupt) => return at().map(Mark::Spoken),
+        None => {}
+    }
+    if replies {
+        if let Some(t) = replied_at(line) {
+            return Some(Mark::Ended(t));
+        }
+    }
+    if line.contains("\"type\":\"user\"") {
+        // First, since a schedule can run a slash command.
+        if line.contains("\"turnOrigin\":\"scheduled\"") {
+            return at().map(Mark::Scheduled);
+        }
+        let spoken = ["human", "peer", "sdk"]
+            .iter()
+            .any(|who| line.contains(&format!("\"turnOrigin\":\"{}\"", who)))
+            || line.contains("\"origin\":{\"kind\":\"peer\"")
+            || (line.contains("\"toolUseResult\":{") && line.contains("\"answers\":{"));
+        if spoken {
+            return at().map(Mark::Spoken);
+        }
+        return line
+            .contains("\"content\":\"<command-")
+            .then_some(Mark::Command);
+    }
+    let queued = line.contains("\"type\":\"queued_command\"")
+        && (line.contains("\"origin\":{\"kind\":\"human\"")
+            || line.contains("\"origin\":{\"kind\":\"peer\""));
+    if queued {
+        at().map(Mark::Spoken)
+    } else {
+        None
+    }
+}
+
+/// When some transcript text last said something, read from its end: `Ok` once
+/// the turn that said it is known to be somebody's, `Err` with the best guess
+/// where the text starts before saying whose it was.
+///
+/// The guess is the end of the oldest turn in it, which nothing says was a
+/// schedule's, or failing that when the oldest scheduled one opened: nobody has
+/// spoken since then at least.
+fn dated(text: &str, replies: bool) -> Result<i64, Option<i64>> {
+    let (mut end, mut oldest) = (None, None);
+    for line in text.lines().rev() {
+        match mark_of(line, replies) {
+            Some(Mark::Spoken(at)) => return Ok(end.unwrap_or(at)),
+            Some(Mark::Command) => {
+                if let Some(at) = end {
+                    return Ok(at);
+                }
             }
-            replied_at(line)
-        })
+            Some(Mark::Ended(at)) => end = end.or(Some(at)),
+            Some(Mark::Scheduled(at)) => (end, oldest) = (None, Some(at)),
+            None => {}
+        }
+    }
+    Err(end.or(oldest))
+}
+
+fn dated_in(path: &Path, replies: bool) -> Option<i64> {
+    let guess = std::cell::Cell::new(None);
+    newest_in(path, |text| match dated(text, replies) {
+        Ok(at) => Some(at),
+        Err(at) => {
+            guess.set(at);
+            None
+        }
     })
+    .or(guess.get())
 }
 
 /// When this line was written, if it is a reply of the model's in the
@@ -390,6 +497,70 @@ mod tests {
         // nothing said at all: the caller falls back to the file's own date
         assert_eq!(said(&[r#"{"type":"mode"}"#, &killed]), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A turn a schedule opened moves nothing, however many of them there have
+    /// been, and neither does the background task it started reporting back.
+    /// Whatever somebody says to it makes the turn theirs.
+    #[test]
+    fn a_scheduled_run_does_not_date_the_session() {
+        let on = |l: &str, day: u32| {
+            let i = l.rfind("\"timestamp\":\"").unwrap() + 13;
+            format!("{}2026-10-{:02}{}", &l[..i], day, &l[i + 10..])
+        };
+        let day = |d: u32, t: &str| Ok(epoch_ms(&format!("2026-10-{d:02}T{t}Z")).unwrap());
+        let of = |lines: &[String]| dated(&lines.join("\n"), false);
+        // 2.1.358: what a cron wakes a session with, and a question answered
+        let woken = r#"{"parentUuid":"a","isSidechain":false,"promptId":"p","type":"user","message":{"role":"user","content":"Daily watcher"},"isMeta":true,"uuid":"u","timestamp":"2026-09-22T09:47:00.572Z","permissionMode":"auto","promptSource":"system","turnOrigin":"scheduled"}"#;
+        let answer = r#"{"isSidechain":false,"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"ok","tool_use_id":"t"}]},"uuid":"u","timestamp":"2026-09-22T09:50:00.000Z","toolUseResult":{"questions":[],"answers":{"Which?":"this"}}}"#;
+        let queued = r#"{"isSidechain":false,"attachment":{"type":"queued_command","prompt":"and this","origin":{"kind":"human"}},"type":"attachment","uuid":"u","timestamp":"2026-09-22T09:50:00.000Z"}"#;
+        let command = r#"{"isSidechain":false,"type":"user","message":{"role":"user","content":"<command-name>/simplify</command-name>"},"uuid":"u","timestamp":"2026-09-22T09:50:00.000Z"}"#;
+        let peer = r#"{"isSidechain":false,"type":"user","message":{"role":"user","content":"Another Claude session sent a message"},"isMeta":true,"uuid":"u","timestamp":"2026-09-22T09:50:00.000Z","origin":{"kind":"peer"},"turnOrigin":"peer"}"#;
+        let (asked, over) = (on(TYPED, 1), on(DURATION, 1));
+        let spoken = day(1, "21:31:20.977");
+
+        assert_eq!(of(&[asked.clone(), over.clone()]), spoken);
+        // three mornings of it, the last one waking again for its own task
+        let mut t = vec![asked.clone(), over.clone()];
+        for d in 2..5 {
+            t.extend([on(woken, d), on(SUMMARY, d), on(DURATION, d)]);
+        }
+        t.extend([on(NOTIFIED, 4), on(DURATION, 4)]);
+        assert_eq!(of(&t), spoken);
+        // …and while the next one is still running
+        t.push(on(woken, 5));
+        assert_eq!(of(&t), spoken);
+        // spoken to during it, by whatever means, it is that and then its end
+        for said in [answer, queued, peer, STOPPED] {
+            let mut t = t.clone();
+            t.push(on(said, 5));
+            let at = crate::json::field(&on(said, 5), "timestamp");
+            assert_eq!(of(&t), Ok(epoch_ms(&at).unwrap()), "{said}");
+            t.push(on(DURATION, 5));
+            assert_eq!(of(&t), day(5, "21:31:20.977"), "{said}");
+        }
+        // a slash command says nothing by itself, and the turn it opens counts
+        let mut c = t.clone();
+        c.push(on(command, 5));
+        assert_eq!(of(&c), spoken);
+        c.push(on(DURATION, 5));
+        assert_eq!(of(&c), day(5, "21:31:20.977"));
+        assert_eq!(of(&[asked.clone(), over.clone(), on(command, 5)]), spoken);
+        // a task reporting back to a turn somebody opened still counts
+        assert_eq!(
+            of(&[asked, over, on(NOTIFIED, 2), on(DURATION, 2)]),
+            day(2, "21:31:20.977")
+        );
+        // not far enough back to tell: a guess, which a deeper read replaces
+        assert_eq!(
+            of(&[on(DURATION, 1), on(woken, 2), on(DURATION, 2)]),
+            Err(spoken.ok())
+        );
+        assert_eq!(
+            of(&[on(woken, 2), on(DURATION, 2), on(woken, 3)]),
+            Err(day(2, "09:47:00.572").ok())
+        );
+        assert_eq!(of(&["{}".to_string()]), Err(None));
     }
 
     /// What a resume appends, a dozen times over: a tail with no turn in it. The

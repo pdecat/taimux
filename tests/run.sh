@@ -1420,7 +1420,7 @@ else
   # has its letters, scattered across four words.
   pnow=$(date +%s)
   {
-    printf 'sess %s 3\n' "$pnow"
+    printf 'sess %s 4\n' "$pnow"
     printf '%s\t-\tclaude\t/p/new.jsonl\t/tmp\t2.1.229\ttrial and error then tests\tt\t%s\n' "$((pnow - 1800))" "$((pnow - 1800))"
     printf '%s\t-\tclaude\t/p/led.jsonl\t/tmp\t2.1.229\trestart the ledger\tt\t%s\n' "$((pnow - 3600))" "$((pnow - 3600))"
     printf '%s\t-\tclaude\t/p/mid.jsonl\t/tmp\t2.1.229\tapple pie\tt\t%s\n' "$((pnow - 2 * 86400))" "$((pnow - 2 * 86400))"
@@ -1590,7 +1590,7 @@ QFEED
   chmod +x "$QT/feed"
   qnow=$(date +%s)
   {
-    printf 'sess %s 3\n' "$qnow"
+    printf 'sess %s 4\n' "$qnow"
     printf '%s\t-\tclaude\t/p/new.jsonl\t/tmp\t2.1.229\tapple pie\tt\t%s\n' "$((qnow - 3600))" "$((qnow - 3600))"
     printf '%s\t-\tclaude\t/p/old.jsonl\t/tmp\t2.1.229\tcherry tart\tt\t%s\n' "$((qnow - 86400))" "$((qnow - 86400))"
   } > "$QT/run/taimux/sessions"
